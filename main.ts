@@ -54,6 +54,49 @@ mkdirSync(out, { recursive: true });
 writeFileSync(join(out, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
 writeFileSync(join(out, 'data.js'), dataScript(radar));
 
+// Re-read the two files we just wrote and refuse to hand in a board and a dashboard that disagree:
+// same row count, the same slug order, the same rank and the same implied value in both.
+type WrittenRow = { slug: string; rank: number; implied_value_usd: number };
+const boardBack = JSON.parse(readFileSync(join(out, 'board.json'), 'utf8')) as { rows: WrittenRow[] };
+const dataText = readFileSync(join(out, 'data.js'), 'utf8');
+const dataStart = dataText.indexOf('{');
+const dataEnd = dataText.lastIndexOf('}');
+let dataRadar: { rows: WrittenRow[] } | undefined;
+try {
+  dataRadar =
+    dataStart >= 0 && dataEnd > dataStart
+      ? (JSON.parse(dataText.slice(dataStart, dataEnd + 1)) as { rows: WrittenRow[] })
+      : undefined;
+} catch {
+  dataRadar = undefined;
+}
+const mismatch = ((): string | null => {
+  if (dataRadar === undefined) return 'data.js does not hold a parseable window.RADAR';
+  if (boardBack.rows.length !== dataRadar.rows.length) {
+    return `board.json has ${boardBack.rows.length} rows but data.js has ${dataRadar.rows.length}`;
+  }
+  for (let i = 0; i < boardBack.rows.length; i++) {
+    const b = boardBack.rows[i]!;
+    const d = dataRadar.rows[i]!;
+    if (b.slug !== d.slug) return `row ${i + 1}: board.json slug ${b.slug} does not match data.js slug ${d.slug}`;
+    if (b.rank !== d.rank) return `row ${i + 1} (${b.slug}): board.json rank ${b.rank} does not match data.js rank ${d.rank}`;
+    if (b.implied_value_usd !== d.implied_value_usd) {
+      return `row ${i + 1} (${b.slug}): board.json implied ${b.implied_value_usd} does not match data.js implied ${d.implied_value_usd}`;
+    }
+  }
+  return null;
+})();
+if (mismatch !== null) {
+  process.stderr.write(`token radar: written board.json and data.js disagree: ${mismatch}\n`);
+  process.exit(1);
+}
+
+const fitSummary = radar.huber_fit;
+const looSummary = radar.loo_comparison;
+process.stdout.write(
+  `token radar: fit n=${fitSummary?.sample_size ?? 'n/a'}, LOO RMSE ln=${looSummary ? looSummary.huber_irls.rmse_ln.toFixed(3) : 'n/a'}, interval_z=${fitSummary ? fitSummary.interval_z.toFixed(3) : 'n/a'}\n`,
+);
+
 /** Copy one directory's regular files into `to`, skipping names that start with a dot. */
 function copyFiles(from: string, to: string): string[] {
   if (!existsSync(from)) return [];

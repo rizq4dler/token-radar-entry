@@ -26,29 +26,48 @@
     if (days >= 365) return (days / 365).toFixed(1) + 'y';
     return Math.max(0, Math.round(days)) + 'd';
   }
-  // The model in one function: the page recomputes a row from the same log-linear Huber
-  // coefficients data.js carries and checks the number board.json carries, so the page's code
-  // and the board's data are visibly the same arithmetic. Falls back to model constants only
-  // if a data.js without a fitted model is loaded.
-  function impliedOf(row, radar) {
+  // The model in one function: the page recomputes the same log-linear Huber fit data.js carries,
+  // including the leverage-adjusted low/high band, and checks the numbers board.json carries, so the
+  // page's code and the board's data are visibly the same arithmetic. Falls back to model constants
+  // only if a data.js without a fitted model is loaded.
+  function fitInputs(row, fit, model) {
+    var raw = row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d;
+    var growth = Math.min(model.growth_cap, Math.max(model.growth_floor, raw));
+    growth = Math.min(fit.growth_domain_pct[1], Math.max(fit.growth_domain_pct[0], growth));
+    var age = row.age_days === null || row.age_days === undefined ? fit.median_age_days : row.age_days;
+    var x = [1, Math.log(Math.max(1, row.tvl_usd)), growth / 100, Math.max(0, age) / 365];
+    var logPred = 0;
+    for (var i = 0; i < x.length; i++) logPred += x[i] * fit.coefficients[i];
+    return { x: x, logPred: logPred };
+  }
+  function quadraticForm(x, m) {
+    var total = 0;
+    for (var i = 0; i < x.length; i++) {
+      for (var j = 0; j < x.length; j++) total += x[i] * m[i][j] * x[j];
+    }
+    return total;
+  }
+  function scoreOf(row, radar) {
     var fit = radar.huber_fit;
     var model = radar.model;
-    if (fit && fit.coefficients && fit.growth_domain_pct) {
-      var raw = row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d;
-      var growth = Math.min(model.growth_cap, Math.max(model.growth_floor, raw));
-      growth = Math.min(fit.growth_domain_pct[1], Math.max(fit.growth_domain_pct[0], growth));
-      var age = row.age_days === null || row.age_days === undefined ? fit.median_age_days : row.age_days;
-      var x = [1, Math.log(Math.max(1, row.tvl_usd)), growth / 100, Math.max(0, age) / 365];
-      var logPred = 0;
-      for (var i = 0; i < x.length; i++) logPred += x[i] * fit.coefficients[i];
-      return Math.max(1, Math.round(Math.exp(logPred)));
+    if (fit && fit.coefficients && fit.growth_domain_pct && fit.inv_xtwx) {
+      var inp = fitInputs(row, fit, model);
+      var leverage = quadraticForm(inp.x, fit.inv_xtwx);
+      var se = fit.residual_scale_ln * Math.sqrt(1 + leverage);
+      var half = fit.interval_z * se;
+      var implied = Math.max(1, Math.round(Math.exp(inp.logPred)));
+      var low = Math.min(implied, Math.max(1, Math.round(Math.exp(inp.logPred - half))));
+      var high = Math.max(implied, Math.round(Math.exp(inp.logPred + half)));
+      return { implied: implied, low: low, high: high };
     }
     var g = Math.min(model.growth_cap, Math.max(model.growth_floor, row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d));
     var gMult = 1 + (g / 100) * model.growth_weight;
     var a = row.age_days === null || row.age_days === undefined ? model.unknown_age_days : row.age_days;
     var maturity = model.maturity_floor + (Math.min(Math.max(a, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
-    return Math.max(1, Math.round(row.tvl_usd * model.base_multiple * gMult * maturity));
+    var est = Math.max(1, Math.round(row.tvl_usd * model.base_multiple * gMult * maturity));
+    return { implied: est, low: Math.max(1, Math.round(est * 0.5)), high: Math.max(est, Math.round(est * 2)) };
   }
+  function impliedOf(row, radar) { return scoreOf(row, radar).implied; }
 
   function el(tag, attrs) {
     var node = document.createElement(tag);
