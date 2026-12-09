@@ -216,8 +216,13 @@ export interface RadarRow {
   implied_value_usd: number;
   implied_low_usd: number;
   implied_high_usd: number;
+  growth_pct: number;
   growth_multiplier: number;
   maturity_multiplier: number;
+  log_tvl_elasticity: number | null;
+  huber_residual_scale_ln: number | null;
+  prediction_leverage: number | null;
+  farm_steps: string[];
 }
 
 export interface LiveRow {
@@ -1440,8 +1445,13 @@ export function radarRow(row: BoardRow): RadarRow {
     implied_value_usd: row.implied_value_usd,
     implied_low_usd: row.implied_low_usd,
     implied_high_usd: row.implied_high_usd,
+    growth_pct: row.model.growth_pct,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
+    log_tvl_elasticity: row.model.log_tvl_elasticity ?? null,
+    huber_residual_scale_ln: row.model.huber_residual_scale_ln ?? null,
+    prediction_leverage: row.model.prediction_leverage ?? null,
+    farm_steps: row.farm_steps,
   };
 }
 
