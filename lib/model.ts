@@ -279,9 +279,9 @@ const DETERMINISTIC_SEED = 0x52414432;
 const VERSION_SUFFIX_RE = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
 
 export const MODEL_LIMITATIONS: readonly string[] = [
-  'Daya jelas model rendah: pada uji LOO protokol live, TVL menyumbang sebagian besar sinyal kecil dengan R2 (ln) sekitar 0.09; Huber IRLS hanya sedikit lebih baik dari baseline flat (selisih RMSE -0.16 ln, CI 95% -0.31 sampai -0.01), sedangkan growth 7 hari dan umur tidak berbeda nyata dari nol.',
-  'Kesalahan tipikal masih lebar: pada LOO hanya 33.9% prediksi jatuh dalam faktor 2x, 45.8% dalam 3x, dan 57.6% dalam 5x nilai aktual dengan RMSE LOO 2.07 unit ln, sehingga rentang rendah/tinggi 68% adalah indikator ketidakpastian dan bukan target harga.',
-  'Peringatan bias data latih: parameter hanya di-fit pada protokol yang sudah punya token dengan mcap_usd positif (tanpa CEX dan sub-pool berversi); protokol pre-token bisa saja tidak pernah meluncurkan token atau meluncur dengan struktur FDV yang berbeda.',
+  'The model has low explanatory power: in the leave-one-out test on live protocols, TVL carries most of the small signal with an R2 (ln) of about 0.09; Huber IRLS is only slightly better than the flat baseline (RMSE difference -0.16 ln, 95% CI -0.31 to -0.01), while seven-day growth and age are not statistically distinct from zero.',
+  'Typical error is still wide: in the leave-one-out test only 33.9% of predictions fall within 2x, 45.8% within 3x, and 57.6% within 5x of the actual value, with a LOO RMSE of 2.07 ln units, so the 68% low/high range is an uncertainty indicator and not a price target.',
+  'Training-data bias warning: parameters are fitted only on protocols that already have a token with positive mcap_usd (excluding CEX and versioned sub-pools); pre-token protocols may never launch a token or may launch with a different FDV structure.',
 ];
 
 function compareStrings(a: string, b: string): number {

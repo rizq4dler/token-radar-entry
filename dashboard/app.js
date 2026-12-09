@@ -119,7 +119,8 @@
     var key = state.sort;
     return list.slice().sort(function (a, b) {
       var av, bv;
-      if (key === 'name') { av = a.name.toLowerCase(); bv = b.name.toLowerCase(); }
+      if (key === 'rank') { av = a.rank; bv = b.rank; }
+      else if (key === 'name') { av = a.name.toLowerCase(); bv = b.name.toLowerCase(); }
       else if (key === 'tvl') { av = a.tvl_usd; bv = b.tvl_usd; }
       else if (key === 'growth') { av = a.change_7d === null ? -Infinity : a.change_7d; bv = b.change_7d === null ? -Infinity : b.change_7d; }
       else if (key === 'age') { av = a.age_days === null ? Infinity : a.age_days; bv = b.age_days === null ? Infinity : b.age_days; }
@@ -175,9 +176,9 @@
     );
   }
 
-  function sortHeader(key, label) {
+  function sortHeader(key, label, defaultDir) {
     return el('th', { scope: 'col' },
-      el('button', { type: 'button', onclick: function () { if (state.sort === key) state.dir = -state.dir; else { state.sort = key; state.dir = -1; } render(); } },
+      el('button', { type: 'button', onclick: function () { if (state.sort === key) state.dir = -state.dir; else { state.sort = key; state.dir = defaultDir || -1; } render(); } },
         label,
         state.sort === key ? el('span', { 'aria-hidden': 'true', text: state.dir < 0 ? ' v' : ' ^' }) : null
       )
@@ -225,12 +226,12 @@
         el('table', null,
           el('caption', { class: 'sub', text: 'Pre-token protocols, strongest implied value first. Select a row for its model and farm plan.' }),
           el('thead', null, el('tr', null,
-            sortHeader('implied', 'Rank'),
+            sortHeader('rank', 'Rank', 1),
             sortHeader('name', 'Protocol'),
             sortHeader('tvl', 'TVL'),
             sortHeader('growth', '7d'),
             sortHeader('age', 'Age'),
-            sortHeader('implied', 'Implied value'),
+            sortHeader('implied', 'Implied value', -1),
             el('th', { scope: 'col', text: 'Token' })
           )),
           tbody
@@ -303,6 +304,38 @@
     );
   }
 
+  function coefficientBy(loo, name) {
+    if (!loo || !Array.isArray(loo.coefficient_bootstrap)) return null;
+    return loo.coefficient_bootstrap.filter(function (c) { return c && c.name === name; })[0] || null;
+  }
+  function significanceText(loo) {
+    if (!loo) return 'The fitted growth and age terms are not statistically distinct from zero.';
+    var parts = [];
+    var boot = loo.rmse_diff_bootstrap ? loo.rmse_diff_bootstrap.huber_minus_fixed : null;
+    var beats = loo.huber_beats_fixed_rmse;
+    if (boot) {
+      var better = beats === true ? 'better than' : beats === false ? 'not better than' : 'compared with';
+      var distinct = boot.statistically_distinct_95pct === true ? 'statistically distinct from' : 'not statistically distinct from';
+      parts.push('Huber IRLS is ' + better + ' the flat baseline: the RMSE difference is ' + fmtNum(boot.delta_rmse_ln, 4) + ' ln (95% CI ' + fmtNum(boot.ci95_low, 4) + ' to ' + fmtNum(boot.ci95_high, 4) + '), ' + distinct + ' the flat baseline.');
+    } else if (typeof beats === 'boolean') {
+      parts.push('Huber IRLS is ' + (beats ? 'better' : 'not better') + ' than the flat baseline on RMSE.');
+    }
+    var growth = coefficientBy(loo, 'growth_fraction');
+    var age = coefficientBy(loo, 'age_years');
+    var tail = 'Growth and age are not statistically distinct from zero';
+    if (growth && age) {
+      tail += ' (growth 95% CI ' + fmtNum(growth.ci95_low, 4) + ' to ' + fmtNum(growth.ci95_high, 4) + '; age 95% CI ' + fmtNum(age.ci95_low, 4) + ' to ' + fmtNum(age.ci95_high, 4) + ').';
+    } else if (growth) {
+      tail += ' (growth 95% CI ' + fmtNum(growth.ci95_low, 4) + ' to ' + fmtNum(growth.ci95_high, 4) + ').';
+    } else if (age) {
+      tail += ' (age 95% CI ' + fmtNum(age.ci95_low, 4) + ' to ' + fmtNum(age.ci95_high, 4) + ').';
+    } else {
+      tail += '.';
+    }
+    parts.push(tail);
+    return parts.join(' ');
+  }
+
   function modelPanel() {
     var fit = DATA.huber_fit;
     var loo = DATA.loo_comparison;
@@ -317,8 +350,8 @@
     var kids = [
       el('h2', { text: 'How implied value is computed' }),
       el('p', { class: 'sub', text: 'One fitted Huber regression scores every protocol. No name is special-cased and no row is hand-picked. The estimate is a model output, not a price.' }),
-      el('div', { class: 'formula', text: 'ln(nilai) = b0 + b1 x ln(TVL) + b2 x growth + b3 x umur_tahun' }),
-      el('p', { class: 'sub', text: 'Coefficients from DATA.huber_fit: b0 = ' + fmtNum(c[0], 4) + ' (intercept), b1 = ' + fmtNum(c[1], 4) + ' (ln TVL elasticity), b2 = ' + fmtNum(c[2], 4) + ' (growth), b3 = ' + fmtNum(c[3], 4) + ' (age). growth is change_7d divided by 100, so it is a fraction of 100 percent. umur_tahun is age_days divided by 365, in years. An unlisted age uses the fitted median of ' + fmtNum(fit.median_age_days, 0) + ' days.' }),
+      el('div', { class: 'formula', text: 'ln(value) = b0 + b1 x ln(TVL) + b2 x growth + b3 x age_years' }),
+      el('p', { class: 'sub', text: 'Coefficients from DATA.huber_fit: b0 = ' + fmtNum(c[0], 4) + ' (intercept), b1 = ' + fmtNum(c[1], 4) + ' (ln TVL elasticity), b2 = ' + fmtNum(c[2], 4) + ' (growth), b3 = ' + fmtNum(c[3], 4) + ' (age_years). growth is change_7d divided by 100, so it is a fraction of 100 percent. age_years is age_days divided by 365, in years. An unlisted age uses the fitted median of ' + fmtNum(fit.median_age_days, 0) + ' days.' }),
       el('p', { class: 'sub', text: 'The growth term is clamped to the training domain before scoring: clamp(change_7d, ' + fmtNum(domain[0], 2) + '%, ' + fmtNum(domain[1], 2) + '%). The low/high range uses interval_z = ' + fmtNum(fit.interval_z, 4) + ' on the log prediction: exp(ln(estimate) plus or minus z x ' + fmtNum(fit.residual_scale_ln, 4) + ' x sqrt(1 + leverage)). The fit uses n = ' + fit.sample_size + ' live-token protocols.' })
     ];
     var table = looTable(loo);
@@ -331,9 +364,38 @@
       DATA.limitations.forEach(function (text) {
         kids.push(el('p', { class: 'sub', text: text }));
       });
-      kids.push(el('p', { class: 'sub', text: 'Huber hanya sedikit lebih baik dari baseline flat (selisih RMSE -0.16 ln, CI 95% -0.31 sampai -0.01), dan growth serta umur tidak berbeda nyata dari nol.' }));
+      kids.push(el('p', { class: 'sub', text: significanceText(loo) }));
     }
     return el('section', { class: 'panel model' }, kids);
+  }
+
+  function splitFarmStep(text) {
+    var action = text;
+    var cost = null;
+    var time = null;
+    var costAt = text.indexOf(' Cost: ');
+    var timeAt = text.indexOf(' Time: ');
+    if (costAt >= 0) {
+      action = text.slice(0, costAt);
+      var costStart = costAt + 7;
+      if (timeAt > costAt) {
+        cost = text.slice(costStart, timeAt);
+        time = text.slice(timeAt + 7);
+      } else {
+        cost = text.slice(costStart);
+      }
+    } else if (timeAt >= 0) {
+      action = text.slice(0, timeAt);
+      time = text.slice(timeAt + 7);
+    }
+    return { action: action, cost: cost, time: time };
+  }
+  function farmStepItem(text) {
+    var parts = splitFarmStep(text);
+    var kids = [el('div', { class: 'step-part step-action' }, el('b', { class: 'step-label', text: 'Action' }), el('span', { text: parts.action }))];
+    if (parts.cost !== null) kids.push(el('div', { class: 'step-part step-cost' }, el('b', { class: 'step-label', text: 'Cost' }), el('span', { text: parts.cost })));
+    if (parts.time !== null) kids.push(el('div', { class: 'step-part step-time' }, el('b', { class: 'step-label', text: 'Time' }), el('span', { text: parts.time })));
+    return el('li', null, kids);
   }
 
   var dialog = el('dialog', { class: 'detail', id: 'detail', 'aria-labelledby': 'detail-title' });
@@ -348,7 +410,8 @@
     var score = scoreOf(row, DATA);
     var fit = DATA.huber_fit;
     var used = fit ? fitInputs(row, fit, DATA.model) : null;
-    var sections = [
+    var elasticity = fit && fit.coefficients ? fit.coefficients[1] : null;
+    var left = el('section', { class: 'detail-column detail-column-left' },
       el('section', { class: 'detail-section' },
         el('h3', { text: 'Implied value' }),
         el('div', { class: 'equation' },
@@ -357,25 +420,24 @@
           el('div', null, el('span', { text: 'Age with no token' }), el('b', { class: 'num', text: fmtAge(row.age_days) })),
           el('div', null, el('span', { text: 'Growth used after clamp' }), el('b', { class: 'num', text: used ? fmtPct(used.growth) : 'n/a' })),
           el('div', null, el('span', { text: 'ln(TVL)' }), el('b', { class: 'num', text: fmtNum(Math.log(Math.max(1, row.tvl_usd)), 4) })),
+          el('div', null, el('span', { text: 'ln TVL elasticity (b1)' }), el('b', { class: 'num', text: fmtNum(elasticity, 4) })),
           el('div', null, el('span', { text: 'ln(estimate) from Huber' }), el('b', { class: 'num', text: used ? fmtNum(used.logPred, 4) : 'n/a' })),
           el('div', null, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: fmtUsd(score.implied) })),
           el('div', null, el('span', { text: 'Low / high band' }), el('b', { class: 'num', text: fmtUsd(score.low) + ' / ' + fmtUsd(score.high) }))
         ),
+        el('p', { class: 'sub', text: elasticity === null ? 'The ln TVL elasticity b1 is not available in this snapshot.' : 'The ln TVL elasticity b1 = ' + fmtNum(elasticity, 4) + ' means a 1% higher TVL is associated with about ' + fmtNum(elasticity, 2) + '% higher implied value, holding growth and age fixed.' }),
         el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the same function scores every protocol. The page recomputes this row as ' + fmtUsd(impliedOf(row, DATA)) + (impliedOf(row, DATA) === row.implied_value_usd ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate, not a price.' })
       )
-    ];
+    );
     var steps = Array.isArray(row.farm_steps) ? row.farm_steps : [];
-    if (steps.length > 0) {
-      sections.push(el('section', { class: 'detail-section' },
+    var right = el('section', { class: 'detail-column detail-column-right' },
+      el('section', { class: 'detail-section' },
         el('h3', { text: 'Farm plan' }),
-        el('ol', { class: 'steps' }, steps.map(function (s) {
-          var at = s.indexOf(' Cost: ');
-          var action = at >= 0 ? s.slice(0, at) : s;
-          var tail = at >= 0 ? s.slice(at + 1) : '';
-          return el('li', null, el('b', { text: action }), el('span', { class: 'cost', text: tail }));
-        }))
-      ));
-    }
+        steps.length > 0
+          ? el('ol', { class: 'steps' }, steps.map(function (s) { return farmStepItem(s); }))
+          : el('p', { class: 'sub', text: 'No farm plan in this snapshot.' })
+      )
+    );
     dialog.appendChild(el('div', { class: 'detail-head' },
       el('div', null,
         el('span', { class: 'brand-name', text: 'Rank ' + row.rank + ' of ' + DATA.board_size }),
@@ -384,7 +446,7 @@
       ),
       el('button', { class: 'close', type: 'button', 'aria-label': 'Close details', text: 'Close', onclick: function () { dialog.close(); } })
     ));
-    sections.forEach(function (section) { dialog.appendChild(section); });
+    dialog.appendChild(el('div', { class: 'detail-columns' }, left, right));
     if (typeof dialog.showModal === 'function') {
       if (!dialog.open) dialog.showModal();
     } else {
@@ -393,6 +455,10 @@
   }
 
   function render() {
+    var active = document.activeElement;
+    var restoreSearch = active && active.id === 'q';
+    var caretStart = restoreSearch ? active.selectionStart : 0;
+    var caretEnd = restoreSearch ? active.selectionEnd : 0;
     app.textContent = '';
     var shell = el('div', { class: 'shell' });
     shell.appendChild(header());
@@ -404,6 +470,13 @@
     app.setAttribute('aria-busy', 'false');
     if (!dialog.isConnected) app.appendChild(dialog);
     if (state.selected) openDetail(state.selected);
+    if (restoreSearch) {
+      var q = document.getElementById('q');
+      if (q) {
+        q.focus();
+        if (typeof q.setSelectionRange === 'function') q.setSelectionRange(caretStart, caretEnd);
+      }
+    }
   }
 
   readHash();
