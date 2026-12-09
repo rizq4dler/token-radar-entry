@@ -274,9 +274,9 @@ const DETERMINISTIC_SEED = 0x52414432;
 const VERSION_SUFFIX_RE = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
 
 export const MODEL_LIMITATIONS: readonly string[] = [
-  'Low explanatory power: in leave-one-out tests on live protocols, TVL explains most of the modest signal (R^2_ln ~ 0.09); 7-day TVL change and age are statistically indistinguishable from zero.',
-  'Wide typical error: only about one-third of live protocols land within 2x of actual market cap (and roughly 58% within 5x), with LOO RMSE around 2.07 natural-log units—treat the 68% low/high range as indicative uncertainty, not a price target.',
-  'Survivorship and launch-regime bias: parameters are fitted strictly on live protocols that already launched a token with recorded mcap_usd > 0 (excluding CEXs and versioned sub-pools); pre-token protocols may never launch a token or may debut under different FDV/float regimes.',
+  'Daya jelas model rendah: pada uji LOO protokol live, TVL menyumbang sebagian besar sinyal kecil dengan R2 (ln) sekitar 0.09; Huber IRLS hanya sedikit lebih baik dari baseline flat (selisih RMSE -0.16 ln, CI 95% -0.31 sampai -0.01), sedangkan growth 7 hari dan umur tidak berbeda nyata dari nol.',
+  'Kesalahan tipikal masih lebar: pada LOO hanya 33.9% prediksi jatuh dalam faktor 2x, 45.8% dalam 3x, dan 57.6% dalam 5x nilai aktual dengan RMSE LOO 2.07 unit ln, sehingga rentang rendah/tinggi 68% adalah indikator ketidakpastian dan bukan target harga.',
+  'Peringatan bias data latih: parameter hanya di-fit pada protokol yang sudah punya token dengan mcap_usd positif (tanpa CEX dan sub-pool berversi); protokol pre-token bisa saja tidak pernah meluncurkan token atau meluncur dengan struktur FDV yang berbeda.',
 ];
 
 function compareStrings(a: string, b: string): number {
@@ -1062,54 +1062,204 @@ export function impliedValue(
   return { implied, low, high, growthPct, growthMult, maturityMult, age, leverage: 0 };
 }
 
+interface ChainGasProfile {
+  tier: 'Ethereum' | 'L2' | 'Solana' | 'Other';
+  setupGas: number;
+  coreGas: number;
+  weeklyGas: number;
+  exitGas: number;
+}
+
+const L2_CHAINS = new Set([
+  'Base',
+  'Arbitrum',
+  'Optimism',
+  'Scroll',
+  'Linea',
+  'zkSync Era',
+  'Blast',
+  'Mode',
+  'Starknet',
+  'Mantle',
+  'Polygon',
+  'Ink',
+  'World Chain',
+  'Morph',
+  'BSquared',
+  'Mezo',
+  'RSK',
+  'Robinhood Chain',
+  'Reya Network',
+]);
+
 function primaryChain(p: SnapshotProtocol): string {
-  return p.chains.length > 0 ? p.chains[0]! : 'its primary network';
+  return p.chains.length > 0 ? p.chains[0]! : 'Primary Chain';
 }
 
-function targetDepositUsd(p: SnapshotProtocol): number {
-  if (p.tvl_usd >= 5_000_000_000) return 250;
-  if (p.tvl_usd >= 1_000_000_000) return 150;
-  if (p.tvl_usd >= 100_000_000) return 100;
-  return 50;
+function chainGasProfile(chain: string): ChainGasProfile {
+  if (chain === 'Ethereum') {
+    return { tier: 'Ethereum', setupGas: 6, coreGas: 8, weeklyGas: 4, exitGas: 6 };
+  }
+  if (chain === 'Solana') {
+    return { tier: 'Solana', setupGas: 0.1, coreGas: 0.1, weeklyGas: 0.1, exitGas: 0.1 };
+  }
+  if (L2_CHAINS.has(chain)) {
+    return { tier: 'L2', setupGas: 1, coreGas: 1, weeklyGas: 1, exitGas: 1 };
+  }
+  return { tier: 'Other', setupGas: 1, coreGas: 2, weeklyGas: 1, exitGas: 2 };
 }
 
-function qualifyingWindowDays(age: number | null): number {
-  if (age === null) return 35;
-  if (age < 180) return 60;
-  if (age < 365) return 45;
-  return 30;
+function fmtGasUsd(amount: number): string {
+  const rounded = Math.round(amount * 100) / 100;
+  return Number.isInteger(rounded) ? `$${rounded}` : `$${rounded.toFixed(2)}`;
 }
 
-function categoryAction(p: SnapshotProtocol, capital: number, chain: string): string {
-  const cat = (p.category ?? '').toLowerCase();
-  if (cat.includes('lend') || cat.includes('cdp') || cat.includes('collateral')) {
-    return `Deposit $${capital} of USDC as collateral on ${p.name} (${chain}) and borrow a conservative 25% share.`;
+function positionSizing(p: SnapshotProtocol, age: number | null): {
+  capital: number;
+  holdDays: number;
+  cycles: number;
+} {
+  let baseCap = 50;
+  if (p.tvl_usd >= 1_000_000_000) baseCap = 200;
+  else if (p.tvl_usd >= 100_000_000) baseCap = 120;
+  else if (p.tvl_usd >= 25_000_000) baseCap = 80;
+
+  const isYoung = age === null || age < 180;
+  const isFalling = p.change_7d !== null && p.change_7d < -5;
+  let capMult = 1;
+  if (isYoung) capMult *= 0.7;
+  if (isFalling) capMult *= 0.75;
+  const capital = Math.max(25, Math.round((baseCap * capMult) / 5) * 5);
+
+  let holdDays = 42;
+  if (age === null || age < 180) holdDays = 21;
+  else if (age < 365) holdDays = 35;
+  if (isFalling) holdDays = Math.max(14, holdDays - 7);
+
+  const cycles = Math.max(2, Math.floor(holdDays / 7));
+  return { capital, holdDays, cycles };
+}
+
+type CategoryTemplateKey =
+  | 'lending'
+  | 'cdp'
+  | 'dex'
+  | 'liquid_staking'
+  | 'yield_vault'
+  | 'derivatives'
+  | 'bridge'
+  | 'rwa'
+  | 'insurance'
+  | 'general';
+
+export function categoryTemplateOf(category: string | null): CategoryTemplateKey {
+  const cat = (category ?? '').toLowerCase();
+  if (cat.includes('cdp') || cat.includes('dual-token stablecoin') || cat.includes('stablecoin wrapper')) return 'cdp';
+  if (cat.includes('lend') || cat.includes('collateral')) return 'lending';
+  if (cat.includes('dex') || cat.includes('liquidity manager')) return 'dex';
+  if (
+    cat.includes('staking') ||
+    cat.includes('restak') ||
+    cat.includes('anchor btc') ||
+    cat.includes('decentralized btc')
+  ) {
+    return 'liquid_staking';
   }
-  if (cat.includes('dex') || cat.includes('yield') || cat.includes('leveraged farm')) {
-    return `Add $${capital} to a deep stable or core liquidity pool on ${p.name} (${chain}) and keep LP tokens unstaked or staked in-app.`;
+  if (
+    cat.includes('yield') ||
+    cat.includes('curator') ||
+    cat.includes('allocator') ||
+    cat.includes('farm')
+  ) {
+    return 'yield_vault';
   }
-  if (cat.includes('bridge')) {
-    return `Bridge $${capital} in USDC to ${chain} via ${p.name} and complete at least two distinct cross-chain transfers.`;
+  if (
+    cat.includes('derivative') ||
+    cat.includes('perpetual') ||
+    cat.includes('basis trading') ||
+    cat.includes('prediction')
+  ) {
+    return 'derivatives';
   }
-  if (cat.includes('staking') || cat.includes('restak')) {
-    return `Stake $${capital} equivalent of the base gas asset through ${p.name} on ${chain} and hold the receipt token.`;
+  if (cat.includes('bridge') || cat === 'chain') return 'bridge';
+  if (cat.includes('rwa') || cat.includes('payment') || cat.includes('crypto card')) return 'rwa';
+  if (
+    cat.includes('insurance') ||
+    cat.includes('cedefi') ||
+    cat.includes('index') ||
+    cat.includes('governance')
+  ) {
+    return 'insurance';
   }
-  if (cat.includes('perpetual') || cat.includes('derivative')) {
-    return `Post $${capital} USDC margin on ${p.name} (${chain}) and maintain modest two-way volume without excessive leverage.`;
+  return 'general';
+}
+
+function categoryCoreSteps(
+  template: CategoryTemplateKey,
+  catLabel: string,
+  chain: string,
+  capital: number,
+  cycles: number,
+): { coreAction: string; recurringAction: string } {
+  switch (template) {
+    case 'lending':
+      return {
+        coreAction: `Supply $${capital} USDC as collateral in the ${catLabel} market on ${chain} with LTV at or below 35%.`,
+        recurringAction: `Execute a small borrow or repayment cycle on ${chain} (${catLabel}) every 7d for ${cycles} rounds.`,
+      };
+    case 'cdp':
+      return {
+        coreAction: `Lock $${capital} collateral in the ${catLabel} vault on ${chain} and mint under 40% debt ratio.`,
+        recurringAction: `Adjust ${catLabel} collateral or repay a small debt slice on ${chain} every 7d for ${cycles} rounds.`,
+      };
+    case 'dex':
+      return {
+        coreAction: `Provide $${capital} to a deep stable or major pair LP pool in the ${catLabel} on ${chain}.`,
+        recurringAction: `Run two $25 swaps and check LP range balance on ${chain} (${catLabel}) every 7d for ${cycles} rounds.`,
+      };
+    case 'liquid_staking':
+      return {
+        coreAction: `Stake $${capital} of base gas or BTC asset via ${catLabel} on ${chain} and retain the receipt token.`,
+        recurringAction: `Verify ${catLabel} receipt balance or restake rewards on ${chain} every 7d for ${cycles} rounds.`,
+      };
+    case 'yield_vault':
+      return {
+        coreAction: `Deposit $${capital} USDC into a capped-risk ${catLabel} vault on ${chain} and keep vault shares.`,
+        recurringAction: `Check ${catLabel} vault utilization and rebalance shares on ${chain} every 7d for ${cycles} rounds.`,
+      };
+    case 'derivatives':
+      return {
+        coreAction: `Post $${capital} USDC margin on the ${catLabel} venue on ${chain} and open a low-leverage hedge.`,
+        recurringAction: `Open and close one small hedged ${catLabel} trade on ${chain} every 7d for ${cycles} rounds.`,
+      };
+    case 'bridge':
+      return {
+        coreAction: `Bridge $${capital} USDC onto ${chain} via the ${catLabel} route and keep funds on-chain.`,
+        recurringAction: `Complete one small transfer or destination check via ${catLabel} on ${chain} every 7d for ${cycles} rounds.`,
+      };
+    case 'rwa':
+      return {
+        coreAction: `Mint or hold $${capital} of the ${catLabel} asset on ${chain} in self-custody.`,
+        recurringAction: `Confirm ${catLabel} yield accrual and rotate $10 on ${chain} every 7d for ${cycles} rounds.`,
+      };
+    case 'insurance':
+      return {
+        coreAction: `Commit $${capital} into an active ${catLabel} pool on ${chain} and retain the position receipt.`,
+        recurringAction: `Review pool terms and cast one ${catLabel} check on ${chain} every 7d for ${cycles} rounds.`,
+      };
+    default:
+      return {
+        coreAction: `Deploy $${capital} USDC into the primary ${catLabel} contract on ${chain} and hold the receipt.`,
+        recurringAction: `Trigger one small ${catLabel} contract interaction on ${chain} every 7d for ${cycles} rounds.`,
+      };
   }
-  if (cat.includes('prediction')) {
-    return `Allocate $${capital} across two active markets on ${p.name} (${chain}) and hold positions until resolution.`;
-  }
-  if (cat.includes('curator') || cat.includes('allocator')) {
-    return `Allocate $${capital} into an active ${p.name} strategy vault on ${chain} and keep vault shares in your wallet.`;
-  }
-  if (cat.includes('stable') || cat.includes('rwa')) {
-    return `Mint or hold $${capital} of ${p.name}'s core asset on ${chain} across multiple snapshot intervals.`;
-  }
-  if (cat.includes('insurance')) {
-    return `Underwrite or purchase $${capital} of protocol cover on ${p.name} (${chain}) for an active term.`;
-  }
-  return `Deploy $${capital} of USDC into ${p.name}'s primary contract on ${chain} and retain the position receipt.`;
+}
+
+function exitThresholdPct(change7d: number | null): number {
+  if (change7d === null) return -15;
+  if (change7d < -10) return Math.round(change7d - 10);
+  if (change7d <= 15) return Math.round(Math.min(-10, change7d - 12));
+  return Math.round(clamp(change7d * -0.25, -25, -10));
 }
 
 /** Format one farm step string within the gate's 20..600 trimmed-character requirement. */
@@ -1121,49 +1271,73 @@ export function stepText(step: FarmStep): string {
 }
 
 /**
- * Derive concrete farming steps purely from snapshot attributes: every step
- * names an action, the primary chain, an estimated cost labeled "est.", and a duration.
+ * Derive 7 concrete, deterministic farming steps purely from snapshot attributes
+ * (no protocol names, conditional program checks, chain gas table, change_7d exit
+ * threshold, and computed budget summary with no-airdrop disclaimer).
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = primaryChain(p);
-  const capital = targetDepositUsd(p);
-  const windowDays = qualifyingWindowDays(age);
-  const gasSetup = capital >= 150 ? 6 : 3;
-  const cadenceNote =
-    p.change_7d !== null && p.change_7d >= 10
-      ? 'weekly while TVL momentum remains elevated'
-      : 'once every 7 to 10 days';
+  const catLabel = p.category ?? 'DeFi';
+  const gas = chainGasProfile(chain);
+  const { capital, holdDays, cycles } = positionSizing(p, age);
+  const template = categoryTemplateOf(p.category);
+  const { coreAction, recurringAction } = categoryCoreSteps(template, catLabel, chain, capital, cycles);
+
+  const step1Gas = gas.setupGas;
+  const step2Gas = gas.coreGas;
+  const step3Gas = roundTo(cycles * gas.weeklyGas, 2);
+  const step4Gas = 0;
+  const step5Gas = gas.exitGas;
+  const step6Gas = 0;
+
+  const totalCapital = capital;
+  const totalGas = roundTo(step1Gas + step2Gas + step3Gas + step4Gas + step5Gas + step6Gas, 2);
+
+  const min1 = 10;
+  const min2 = 15;
+  const min3 = cycles * 10;
+  const min5 = 5;
+  const min6 = 10;
+  const totalActiveMin = min1 + min2 + min3 + min5 + min6;
+
+  const exitPct = exitThresholdPct(p.change_7d);
+  const cur7d = p.change_7d === null ? 'n/a' : `${roundTo(p.change_7d, 1)}%`;
 
   return [
     {
-      text: `Prepare a dedicated wallet on ${chain} funded solely for farming ${p.name} and verify the official domain before signing.`,
-      cost: `est. $2 in ${chain} gas`,
-      time: '10 minutes',
+      text: `Fund a fresh ${chain} wallet and check official ${catLabel} docs for whether a points or rewards track exists.`,
+      cost: `est. ${fmtGasUsd(step1Gas)} gas (${gas.tier})`,
+      time: `${min1} min`,
     },
     {
-      text: categoryAction(p, capital, chain),
-      cost: `est. $${capital} working capital + $${gasSetup} ${chain} gas`,
-      time: '15 minutes',
+      text: coreAction,
+      cost: `est. $${capital} cap + ${fmtGasUsd(step2Gas)} gas`,
+      time: `${min2} min`,
     },
     {
-      text: `Refresh on-chain activity on ${chain} ${cadenceNote} with a small rebalance, claim, or governance interaction.`,
-      cost: `est. $1-$3 in ${chain} gas per action`,
-      time: '10 minutes per cycle',
+      text: recurringAction,
+      cost: `est. ${fmtGasUsd(step3Gas)} gas (${cycles}x ${fmtGasUsd(gas.weeklyGas)})`,
+      time: `${min3} min total`,
     },
     {
-      text: `Maintain the active ${chain} balance on ${p.name} for at least ${windowDays} consecutive days to span multiple eligibility checkpoints.`,
-      cost: `est. $${capital} capital lockup on ${chain} (recoverable)`,
-      time: `${windowDays} days`,
+      text: `Hold the ${chain} ${catLabel} position across ${holdDays} days (sized by TVL, age, and 7d trend).`,
+      cost: `est. $${capital} locked`,
+      time: `${holdDays} days`,
     },
     {
-      text: `Check ${p.name}'s official points or rewards portal on ${chain} before withdrawing and claim only through verified links.`,
-      cost: `est. $0 to check on ${chain} (never pay extra claim fees)`,
-      time: '10 minutes',
+      text: `Exit ${chain} ${catLabel} if 7d TVL drops past ${exitPct}% (now ${cur7d}) or security risk rises.`,
+      cost: `est. ${fmtGasUsd(step5Gas)} exit gas`,
+      time: `${min5} min`,
     },
     {
-      text: `Log every ${chain} transaction hash, deposit size, and date for ${p.name} in a ledger so the position can be audited or unwound.`,
-      cost: `est. $0 on ${chain} (recordkeeping only)`,
-      time: '5 minutes weekly',
+      text: `If ${chain} ${catLabel} announces rewards, verify official links before claiming and logging txs.`,
+      cost: `est. $0 check`,
+      time: `${min6} min`,
+    },
+    {
+      text: `Budget on ${chain} ${catLabel}: verify total outlay; airdrop is NOT guaranteed.`,
+      cost: `est. $${totalCapital} cap + ${fmtGasUsd(totalGas)} gas`,
+      time: `${holdDays}d + ${totalActiveMin}m`,
     },
   ];
 }
