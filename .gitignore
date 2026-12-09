@@ -1,0 +1,5 @@
+wallet.json
+*keypair*
+node_modules/
+input/
+out*/
