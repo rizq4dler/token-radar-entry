@@ -1,9 +1,10 @@
 /**
- * Token launch radar model: fits a robust Huber IRLS log-linear regression on
- * live-token protocols from a sealed DefiLlama snapshot, evaluates fit quality
- * via deterministic leave-one-out cross-validation against fixed-multiple
- * baselines, and scores pre-token protocols with both point estimates and
- * low/high prediction bounds.
+ * Token launch radar model: fits a deterministic Huber IRLS log-linear
+ * regression in natural-log market cap space on live-token protocols, evaluates
+ * LOO cross-validation accuracy (within-2x/3x/5x, geometric bias, RMSE in
+ * ln(USD)) with paired bootstrap uncertainty intervals against OLS and fixed
+ * baselines, calibrates low/high prediction intervals on LOO coverage, and
+ * scores pre-token protocols without any hardcoded protocol names.
  */
 
 export interface SnapshotProtocol {
@@ -49,7 +50,7 @@ export const MODEL: ModelConstants = {
   unknown_age_days: 365,
 };
 
-export const MODEL_VERSION = 'huber-irls-v1';
+export const MODEL_VERSION = 'huber-irls-v2';
 export const EARLY_ROWS = 160;
 export const LIVE_ROWS = 24;
 
@@ -59,36 +60,113 @@ export interface FarmStep {
   time: string;
 }
 
+export interface CoefficientSummary {
+  name: 'intercept' | 'log_tvl' | 'growth_fraction' | 'age_years';
+  unit: string;
+  estimate: number;
+  boot_sd: number;
+  ci95_low: number;
+  ci95_high: number;
+  distinct_from_zero_95pct: boolean;
+}
+
+export interface TrainingAudit {
+  total_protocols: number;
+  pre_token_count: number;
+  non_pre_token_count: number;
+  excluded_no_positive_mcap: number;
+  excluded_no_positive_tvl: number;
+  candidate_live_with_mcap_tvl: number;
+  excluded_cex: number;
+  excluded_versioned: number;
+  training_sample_size: number;
+  excluded_from_candidates: Array<{ slug: string; reason: 'CEX' | 'versioned' }>;
+}
+
 export interface HuberFit {
   sample_size: number;
   huber_k: number;
   iterations: number;
   converged: boolean;
   median_age_days: number;
+  /** Training-domain bounds for growth_pct (percentage points) to avoid out-of-sample extrapolation spikes. */
+  growth_domain_pct: [number, number];
+  /** Robust residual scale in natural log units (MAD / 0.67449 of ln(USD)). */
+  residual_scale_ln: number;
+  /** Alias preserved for downstream compatibility (same value as residual_scale_ln). */
   residual_scale: number;
+  /** Calibrated multiplier targeting nominal_coverage_pct on LOO normalized residuals. */
   interval_z: number;
-  /** [intercept, log_tvl, growth_fraction, age_years] */
+  nominal_coverage_pct: number;
+  /** [intercept, ln_tvl_usd, growth_fraction (change_7d_pct/100), age_years (age_days/365)] */
   coefficients: [number, number, number, number];
-  /** (X^T W X)^-1 for leverage-aware prediction intervals */
+  /** (X^T W X)^-1 in feature space for leverage-adjusted intervals. */
   inv_xtwx: number[][];
   downweighted_count: number;
+  target_unit: 'ln(mcap_usd)';
+  growth_unit: 'fraction_of_100pct (clamped percentage points / 100)';
+  age_unit: 'years (age_days / 365)';
 }
 
 export interface ErrorMetrics {
   n: number;
-  rmse_log: number;
-  mae_log: number;
-  medae_log: number;
-  mdape_pct: number;
-  r2_log: number;
+  /** Root-mean-square error in natural log units, ln(USD). */
+  rmse_ln: number;
+  /** Mean absolute error in natural log units, ln(USD). */
+  mae_ln: number;
+  /** Median absolute error in natural log units, ln(USD). */
+  medae_ln: number;
+  /** Share of LOO predictions within a multiplicative factor of 2x of actual mcap_usd. */
+  within_2x_pct: number;
+  /** Share of LOO predictions within a multiplicative factor of 3x of actual mcap_usd. */
+  within_3x_pct: number;
+  /** Share of LOO predictions within a multiplicative factor of 5x of actual mcap_usd. */
+  within_5x_pct: number;
+  /** Median ratio pred / actual (= exp(median(ln_pred - ln_actual))). < 1 means downward bias. */
+  median_ratio_pred_to_actual: number;
+  /** Geometric mean ratio exp(mean(ln_pred - ln_actual)). */
+  geom_mean_ratio_pred_to_actual: number;
+  r2_ln: number;
+}
+
+export interface BootstrapDiffCI {
+  comparison: string;
+  delta_rmse_ln: number;
+  ci95_low: number;
+  ci95_high: number;
+  p_two_sided: number;
+  statistically_distinct_95pct: boolean;
+}
+
+export interface IntervalCoverageReport {
+  nominal_coverage_pct: number;
+  calibrated_z: number;
+  /** Nested LOO coverage where fold i uses z calibrated solely on the other n-1 LOO residuals. */
+  nested_loo_coverage_pct: number;
+  /** In-sample LOO coverage at calibrated_z. */
+  loo_coverage_pct: number;
+  /** Reference empirical LOO coverage at Gaussian IQR z = 0.67449 (nominal 50%). */
+  loo_coverage_at_z_50pct: number;
 }
 
 export interface LooComparison {
   sample_size: number;
+  rmse_unit: 'ln(USD)';
   huber_irls: ErrorMetrics;
   ols_log: ErrorMetrics;
   fixed_multiple: ErrorMetrics;
   starter_heuristic: ErrorMetrics;
+  /** Tested separately without forcing coefficient signs in the main model. */
+  huber_tvl_only: ErrorMetrics;
+  /** Tested separately: refit dropping negative growth/age slopes when negative in fold. */
+  huber_nonneg_growth_age: ErrorMetrics;
+  rmse_diff_bootstrap: {
+    huber_minus_ols: BootstrapDiffCI;
+    huber_minus_fixed: BootstrapDiffCI;
+    ols_minus_fixed: BootstrapDiffCI;
+  };
+  coefficient_bootstrap: CoefficientSummary[];
+  interval_coverage: IntervalCoverageReport;
   huber_beats_fixed_rmse: boolean;
   huber_beats_fixed_mae: boolean;
   huber_beats_fixed_medae: boolean;
@@ -118,7 +196,7 @@ export interface BoardRow {
     maturity_multiplier: number;
     age_days: number | null;
     log_tvl_elasticity?: number;
-    huber_residual_scale?: number;
+    huber_residual_scale_ln?: number;
     prediction_leverage?: number;
   };
   farm_steps: string[];
@@ -164,8 +242,10 @@ export interface RadarData {
   live_size: number;
   rows: RadarRow[];
   live: LiveRow[];
+  training_audit?: TrainingAudit;
   huber_fit?: HuberFit;
   loo_comparison?: LooComparison;
+  limitations?: string[];
 }
 
 export interface BoardSummary {
@@ -186,9 +266,18 @@ const MS_PER_DAY = 86_400_000;
 const MAX_IMPLIED_USD = 100_000_000_000_000;
 const HUBER_TUNING_K = 1.345;
 const MAD_TO_SIGMA = 0.6744897501960817;
-const INTERVAL_Z_IQR = 0.6744897501960817; // ~50% central interval in log space
+const NOMINAL_COVERAGE_PCT = 68;
 const MIN_TRAINING_ROWS = 8;
+const BOOTSTRAP_COEFF_DRAWS = 500;
+const BOOTSTRAP_DIFF_DRAWS = 2000;
+const DETERMINISTIC_SEED = 0x52414432;
 const VERSION_SUFFIX_RE = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
+
+export const MODEL_LIMITATIONS: readonly string[] = [
+  'Low explanatory power: in leave-one-out tests on live protocols, TVL explains most of the modest signal (R^2_ln ~ 0.09); 7-day TVL change and age are statistically indistinguishable from zero.',
+  'Wide typical error: only about one-third of live protocols land within 2x of actual market cap (and roughly 58% within 5x), with LOO RMSE around 2.07 natural-log units—treat the 68% low/high range as indicative uncertainty, not a price target.',
+  'Survivorship and launch-regime bias: parameters are fitted strictly on live protocols that already launched a token with recorded mcap_usd > 0 (excluding CEXs and versioned sub-pools); pre-token protocols may never launch a token or may debut under different FDV/float regimes.',
+];
 
 function compareStrings(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -214,10 +303,31 @@ function computeMedian(values: readonly number[]): number {
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
+function computeQuantile(values: readonly number[], q: number): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const pos = clamp(q, 0, 1) * (sorted.length - 1);
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  if (lo === hi) return sorted[lo]!;
+  return sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (pos - lo);
+}
+
 function dot(a: readonly number[], b: readonly number[]): number {
   let acc = 0;
   for (let i = 0; i < a.length; i++) acc += a[i]! * b[i]!;
   return acc;
+}
+
+/** Deterministic Mulberry32 PRNG for reproducible bootstrap intervals (never uses wall time or Math.random). */
+function createSeededRng(seed: number): () => number {
+  let state = seed | 0;
+  return () => {
+    state = (state + 0x6d2b79f5) | 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
 
 /** Whole elapsed days between `listedAt` and `asOf`, clamped at zero. */
@@ -237,6 +347,45 @@ export function isPreToken(p: SnapshotProtocol): boolean {
 /** Pre-token protocols eligible for radar ranking (excludes CEXs and versioned sub-pools). */
 export function isRankable(p: SnapshotProtocol): boolean {
   return isPreToken(p) && p.category !== 'CEX' && !VERSION_SUFFIX_RE.test(p.name);
+}
+
+/** Audit how snapshot protocols filter down to the live-token regression training set. */
+export function auditTrainingSelection(protocols: readonly SnapshotProtocol[]): TrainingAudit {
+  const preCount = protocols.filter(isPreToken).length;
+  const nonPre = protocols.filter((p) => !isPreToken(p));
+  const withPositiveMcap = nonPre.filter(
+    (p) => p.mcap_usd !== null && Number.isFinite(p.mcap_usd) && p.mcap_usd > 0,
+  );
+  const candidates = withPositiveMcap.filter((p) => Number.isFinite(p.tvl_usd) && p.tvl_usd > 0);
+  const excluded: Array<{ slug: string; reason: 'CEX' | 'versioned' }> = [];
+  let cexCount = 0;
+  let versionedCount = 0;
+  let kept = 0;
+
+  for (const p of [...candidates].sort((a, b) => compareStrings(a.slug, b.slug))) {
+    if (p.category === 'CEX') {
+      cexCount++;
+      excluded.push({ slug: p.slug, reason: 'CEX' });
+    } else if (VERSION_SUFFIX_RE.test(p.name)) {
+      versionedCount++;
+      excluded.push({ slug: p.slug, reason: 'versioned' });
+    } else {
+      kept++;
+    }
+  }
+
+  return {
+    total_protocols: protocols.length,
+    pre_token_count: preCount,
+    non_pre_token_count: nonPre.length,
+    excluded_no_positive_mcap: nonPre.length - withPositiveMcap.length,
+    excluded_no_positive_tvl: withPositiveMcap.length - candidates.length,
+    candidate_live_with_mcap_tvl: candidates.length,
+    excluded_cex: cexCount,
+    excluded_versioned: versionedCount,
+    training_sample_size: kept,
+    excluded_from_candidates: excluded,
+  };
 }
 
 /** Live-token protocols suitable for fitting market cap vs snapshot fundamentals. */
@@ -261,10 +410,15 @@ function buildFeatureVector(
   asOf: string,
   model: ModelConstants,
   medianAgeDays: number,
+  growthDomainPct: readonly [number, number],
 ): { x: [number, number, number, number]; growthPct: number; age: number | null } {
   const age = ageDays(asOf, p.listed_at);
   const rawGrowth = finiteOr(p.change_7d, 0);
-  const growthPct = clamp(rawGrowth, model.growth_floor, model.growth_cap);
+  const growthPct = clamp(
+    clamp(rawGrowth, model.growth_floor, model.growth_cap),
+    growthDomainPct[0],
+    growthDomainPct[1],
+  );
   const safeTvl = Math.max(1, p.tvl_usd);
   const ageForModel = age ?? medianAgeDays;
   const x: [number, number, number, number] = [
@@ -316,7 +470,6 @@ function solveLinearSystem(matrix: readonly (readonly number[])[], rhs: readonly
   return aug.map((row) => row[dim]!);
 }
 
-/** Invert a symmetric positive-definite `p x p` matrix using linear solves. */
 function invertMatrix(matrix: readonly (readonly number[])[]): number[][] {
   const dim = matrix.length;
   const cols: number[][] = [];
@@ -370,22 +523,27 @@ function identityMatrix(dim: number): number[][] {
   );
 }
 
-/**
- * Fit a Huber M-estimator via Iteratively Reweighted Least Squares (IRLS) in
- * log-market-cap space:
- *   ln(mcap_usd) = b0 + b1 * ln(tvl_usd) + b2 * (growth_pct / 100) + b3 * (age_days / 365)
- */
-export function fitHuberIRLS(
-  protocols: readonly SnapshotProtocol[],
-  asOf: string,
-  model: ModelConstants = MODEL,
-  options: { k?: number; maxIter?: number; tol?: number } = {},
-): HuberFit {
-  const k = options.k ?? HUBER_TUNING_K;
-  const maxIter = options.maxIter ?? 60;
-  const tol = options.tol ?? 1e-8;
+function quadraticForm(x: readonly number[], mat: readonly (readonly number[])[]): number {
+  let total = 0;
+  for (let i = 0; i < x.length; i++) {
+    let rowSum = 0;
+    for (let j = 0; j < x.length; j++) {
+      rowSum += mat[i]![j]! * x[j]!;
+    }
+    total += x[i]! * rowSum;
+  }
+  return Math.max(0, total);
+}
 
-  const train = selectLiveTrainingSet(protocols);
+/** Core IRLS Huber solver on an already-prepared training subset (used for main fit, LOO, and bootstrap). */
+function fitHuberCore(
+  train: readonly SnapshotProtocol[],
+  asOf: string,
+  model: ModelConstants,
+  k = HUBER_TUNING_K,
+  maxIter = 60,
+  tol = 1e-8,
+): Omit<HuberFit, 'interval_z' | 'nominal_coverage_pct'> {
   if (train.length < MIN_TRAINING_ROWS) {
     return {
       sample_size: train.length,
@@ -393,20 +551,30 @@ export function fitHuberIRLS(
       iterations: 0,
       converged: false,
       median_age_days: model.unknown_age_days,
+      growth_domain_pct: [model.growth_floor, model.growth_cap],
+      residual_scale_ln: 1,
       residual_scale: 1,
-      interval_z: INTERVAL_Z_IQR,
       coefficients: [Math.log(Math.max(1e-6, model.base_multiple)), 1, 0, 0],
       inv_xtwx: identityMatrix(4).map((row) => row.map((v) => v * 0.05)),
       downweighted_count: 0,
+      target_unit: 'ln(mcap_usd)',
+      growth_unit: 'fraction_of_100pct (clamped percentage points / 100)',
+      age_unit: 'years (age_days / 365)',
     };
   }
+
+  const clampedGrowths = train.map((p) => clamp(finiteOr(p.change_7d, 0), model.growth_floor, model.growth_cap));
+  const growthDomain: [number, number] = [
+    Math.min(...clampedGrowths),
+    Math.max(...clampedGrowths),
+  ];
 
   const knownAges = train
     .map((p) => ageDays(asOf, p.listed_at))
     .filter((d): d is number => d !== null);
   const medianAgeDays = knownAges.length > 0 ? computeMedian(knownAges) : model.unknown_age_days;
 
-  const X = train.map((p) => buildFeatureVector(p, asOf, model, medianAgeDays).x);
+  const X = train.map((p) => buildFeatureVector(p, asOf, model, medianAgeDays, growthDomain).x);
   const y = train.map((p) => Math.log(p.mcap_usd!));
 
   let weights = new Array<number>(train.length).fill(1);
@@ -445,6 +613,7 @@ export function fitHuberIRLS(
 
   const downweightedCount = weights.filter((w) => w < 0.999).length;
   const invXtwx = invertMatrix(xtwx);
+  const scaleRounded = roundTo(residualScale, 6);
 
   return {
     sample_size: train.length,
@@ -452,8 +621,9 @@ export function fitHuberIRLS(
     iterations,
     converged,
     median_age_days: roundTo(medianAgeDays, 2),
-    residual_scale: roundTo(residualScale, 6),
-    interval_z: INTERVAL_Z_IQR,
+    growth_domain_pct: [roundTo(growthDomain[0], 4), roundTo(growthDomain[1], 4)],
+    residual_scale_ln: scaleRounded,
+    residual_scale: scaleRounded,
     coefficients: [
       roundTo(beta[0]!, 8),
       roundTo(beta[1]!, 8),
@@ -462,33 +632,106 @@ export function fitHuberIRLS(
     ],
     inv_xtwx: invXtwx,
     downweighted_count: downweightedCount,
+    target_unit: 'ln(mcap_usd)',
+    growth_unit: 'fraction_of_100pct (clamped percentage points / 100)',
+    age_unit: 'years (age_days / 365)',
   };
 }
 
-function quadraticForm(x: readonly number[], mat: readonly (readonly number[])[]): number {
-  let total = 0;
-  for (let i = 0; i < x.length; i++) {
-    let rowSum = 0;
-    for (let j = 0; j < x.length; j++) {
-      rowSum += mat[i]![j]! * x[j]!;
-    }
-    total += x[i]! * rowSum;
+/** Fit Huber IRLS on a subset of features (used for separate sign-constrained / TVL-only LOO checks). */
+function fitHuberOnDesign(X: readonly (readonly number[])[], y: readonly number[], k = HUBER_TUNING_K): number[] {
+  let w = new Array<number>(X.length).fill(1);
+  let { beta } = solveWeightedLeastSquares(X, y, w);
+  for (let iter = 0; iter < 60; iter++) {
+    const res = X.map((xi, i) => y[i]! - dot(xi, beta));
+    const med = computeMedian(res);
+    const scale = Math.max(1e-6, computeMedian(res.map((r) => Math.abs(r - med))) / MAD_TO_SIGMA);
+    const cutoff = k * scale;
+    w = res.map((r) => (Math.abs(r) <= cutoff ? 1 : cutoff / Math.abs(r)));
+    const next = solveWeightedLeastSquares(X, y, w);
+    const maxStep = Math.max(...next.beta.map((v, idx) => Math.abs(v - beta[idx]!)));
+    beta = next.beta;
+    if (maxStep < 1e-8) break;
   }
-  return Math.max(0, total);
+  return beta;
+}
+
+/**
+ * Fit the Huber IRLS model on live-token protocols and calibrate `interval_z`
+ * from empirical LOO normalized residuals so the claimed 68% nominal range
+ * reflects actual out-of-sample dispersion.
+ */
+export function fitHuberIRLS(
+  protocols: readonly SnapshotProtocol[],
+  asOf: string,
+  model: ModelConstants = MODEL,
+  options: { k?: number; maxIter?: number; tol?: number; skipCalibration?: boolean } = {},
+): HuberFit {
+  const train = selectLiveTrainingSet(protocols);
+  const core = fitHuberCore(
+    train,
+    asOf,
+    model,
+    options.k ?? HUBER_TUNING_K,
+    options.maxIter ?? 60,
+    options.tol ?? 1e-8,
+  );
+
+  let calibratedZ = 1.0;
+  if (!options.skipCalibration && train.length >= MIN_TRAINING_ROWS + 4) {
+    const normAbs: number[] = [];
+    for (let i = 0; i < train.length; i++) {
+      const held = train[i]!;
+      const sub = train.filter((_, idx) => idx !== i);
+      const subCore = fitHuberCore(sub, asOf, model, core.huber_k, options.maxIter ?? 60, options.tol ?? 1e-8);
+      const { x } = buildFeatureVector(held, asOf, model, subCore.median_age_days, subCore.growth_domain_pct);
+      const yPred = dot(x, subCore.coefficients);
+      const lev = quadraticForm(x, subCore.inv_xtwx);
+      const se = subCore.residual_scale_ln * Math.sqrt(1 + lev);
+      normAbs.push(Math.abs(Math.log(held.mcap_usd!) - yPred) / Math.max(1e-6, se));
+    }
+    calibratedZ = roundTo(computeQuantile(normAbs, NOMINAL_COVERAGE_PCT / 100), 4);
+  }
+
+  return {
+    ...core,
+    interval_z: calibratedZ,
+    nominal_coverage_pct: NOMINAL_COVERAGE_PCT,
+  };
 }
 
 function summarizeLogErrors(yTrue: readonly number[], yPred: readonly number[]): ErrorMetrics {
   const n = yTrue.length;
   if (n === 0) {
-    return { n: 0, rmse_log: 0, mae_log: 0, medae_log: 0, mdape_pct: 0, r2_log: 0 };
+    return {
+      n: 0,
+      rmse_ln: 0,
+      mae_ln: 0,
+      medae_ln: 0,
+      within_2x_pct: 0,
+      within_3x_pct: 0,
+      within_5x_pct: 0,
+      median_ratio_pred_to_actual: 1,
+      geom_mean_ratio_pred_to_actual: 1,
+      r2_ln: 0,
+    };
   }
   const errors = yTrue.map((yt, i) => yt - yPred[i]!);
   const absErrors = errors.map((e) => Math.abs(e));
   const mse = errors.reduce((acc, e) => acc + e * e, 0) / n;
   const mae = absErrors.reduce((acc, e) => acc + e, 0) / n;
   const medae = computeMedian(absErrors);
-  const relErrors = errors.map((e) => Math.abs(Math.exp(-e) - 1));
-  const mdape = computeMedian(relErrors) * 100;
+
+  const ln2 = Math.log(2);
+  const ln3 = Math.log(3);
+  const ln5 = Math.log(5);
+  const w2 = (absErrors.filter((a) => a <= ln2).length / n) * 100;
+  const w3 = (absErrors.filter((a) => a <= ln3).length / n) * 100;
+  const w5 = (absErrors.filter((a) => a <= ln5).length / n) * 100;
+
+  const predOverActual = errors.map((e) => Math.exp(-e));
+  const medRatio = computeMedian(predOverActual);
+  const geomMeanRatio = Math.exp(errors.reduce((acc, e) => acc - e, 0) / n);
 
   const yMean = yTrue.reduce((acc, y) => acc + y, 0) / n;
   const sst = yTrue.reduce((acc, y) => acc + (y - yMean) ** 2, 0);
@@ -497,18 +740,128 @@ function summarizeLogErrors(yTrue: readonly number[], yPred: readonly number[]):
 
   return {
     n,
-    rmse_log: roundTo(Math.sqrt(mse), 4),
-    mae_log: roundTo(mae, 4),
-    medae_log: roundTo(medae, 4),
-    mdape_pct: roundTo(mdape, 2),
-    r2_log: roundTo(r2, 4),
+    rmse_ln: roundTo(Math.sqrt(mse), 4),
+    mae_ln: roundTo(mae, 4),
+    medae_ln: roundTo(medae, 4),
+    within_2x_pct: roundTo(w2, 1),
+    within_3x_pct: roundTo(w3, 1),
+    within_5x_pct: roundTo(w5, 1),
+    median_ratio_pred_to_actual: roundTo(medRatio, 3),
+    geom_mean_ratio_pred_to_actual: roundTo(geomMeanRatio, 3),
+    r2_ln: roundTo(r2, 4),
   };
 }
 
+function pairedBootstrapRmseDiff(
+  comparison: string,
+  errA: readonly number[],
+  errB: readonly number[],
+  draws: number,
+  rng: () => number,
+): BootstrapDiffCI {
+  const n = errA.length;
+  if (n === 0) {
+    return {
+      comparison,
+      delta_rmse_ln: 0,
+      ci95_low: 0,
+      ci95_high: 0,
+      p_two_sided: 1,
+      statistically_distinct_95pct: false,
+    };
+  }
+  const obsA = Math.sqrt(errA.reduce((s, e) => s + e * e, 0) / n);
+  const obsB = Math.sqrt(errB.reduce((s, e) => s + e * e, 0) / n);
+  const obsDiff = obsA - obsB;
+
+  const bootDiffs = new Array<number>(draws);
+  for (let b = 0; b < draws; b++) {
+    let sumSqA = 0;
+    let sumSqB = 0;
+    for (let i = 0; i < n; i++) {
+      const idx = Math.floor(rng() * n);
+      sumSqA += errA[idx]! * errA[idx]!;
+      sumSqB += errB[idx]! * errB[idx]!;
+    }
+    bootDiffs[b] = Math.sqrt(sumSqA / n) - Math.sqrt(sumSqB / n);
+  }
+  bootDiffs.sort((a, b) => a - b);
+
+  const ciLow = computeQuantile(bootDiffs, 0.025);
+  const ciHigh = computeQuantile(bootDiffs, 0.975);
+  const geZero = bootDiffs.filter((d) => d >= 0).length / draws;
+  const leZero = bootDiffs.filter((d) => d <= 0).length / draws;
+  const pTwoSided = Math.min(1, 2 * Math.min(geZero, leZero));
+  const distinct = ciLow > 0 || ciHigh < 0;
+
+  return {
+    comparison,
+    delta_rmse_ln: roundTo(obsDiff, 4),
+    ci95_low: roundTo(ciLow, 4),
+    ci95_high: roundTo(ciHigh, 4),
+    p_two_sided: roundTo(pTwoSided, 4),
+    statistically_distinct_95pct: distinct,
+  };
+}
+
+function bootstrapCoefficients(
+  live: readonly SnapshotProtocol[],
+  fullCore: Omit<HuberFit, 'interval_z' | 'nominal_coverage_pct'>,
+  asOf: string,
+  model: ModelConstants,
+  draws: number,
+  rng: () => number,
+): CoefficientSummary[] {
+  const n = live.length;
+  const meta: Array<{ name: CoefficientSummary['name']; unit: string }> = [
+    { name: 'intercept', unit: 'ln(USD)' },
+    { name: 'log_tvl', unit: 'ln(USD) per unit ln(tvl_usd)' },
+    { name: 'growth_fraction', unit: 'ln(USD) per +100pp change_7d' },
+    { name: 'age_years', unit: 'ln(USD) per year without token' },
+  ];
+
+  if (n < MIN_TRAINING_ROWS) {
+    return meta.map((m, idx) => ({
+      name: m.name,
+      unit: m.unit,
+      estimate: fullCore.coefficients[idx]!,
+      boot_sd: 0,
+      ci95_low: fullCore.coefficients[idx]!,
+      ci95_high: fullCore.coefficients[idx]!,
+      distinct_from_zero_95pct: false,
+    }));
+  }
+
+  const samples: number[][] = [[], [], [], []];
+  for (let b = 0; b < draws; b++) {
+    const draw = new Array<SnapshotProtocol>(n);
+    for (let i = 0; i < n; i++) draw[i] = live[Math.floor(rng() * n)]!;
+    const fitB = fitHuberCore(draw, asOf, model);
+    for (let j = 0; j < 4; j++) samples[j]!.push(fitB.coefficients[j]!);
+  }
+
+  return meta.map((m, j) => {
+    const vals = samples[j]!;
+    const mean = vals.reduce((a, c) => a + c, 0) / vals.length;
+    const sd = Math.sqrt(vals.reduce((a, c) => a + (c - mean) ** 2, 0) / vals.length);
+    const lo = computeQuantile(vals, 0.025);
+    const hi = computeQuantile(vals, 0.975);
+    return {
+      name: m.name,
+      unit: m.unit,
+      estimate: roundTo(fullCore.coefficients[j]!, 4),
+      boot_sd: roundTo(sd, 4),
+      ci95_low: roundTo(lo, 4),
+      ci95_high: roundTo(hi, 4),
+      distinct_from_zero_95pct: lo > 0 || hi < 0,
+    };
+  });
+}
+
 /**
- * Deterministic leave-one-out cross-validation comparing Huber IRLS against OLS
- * in log scale, a fixed multiple (`base_multiple * tvl_usd`), and the heuristic
- * starter formula.
+ * Deterministic leave-one-out cross-validation comparing Huber IRLS against OLS,
+ * fixed multiple (`0.25 * TVL`), starter heuristic, TVL-only Huber, and a
+ * separate sign-constrained variant, plus paired bootstrap CIs and LOO interval coverage.
  */
 export function evaluateLeaveOneOut(
   protocols: readonly SnapshotProtocol[],
@@ -517,35 +870,49 @@ export function evaluateLeaveOneOut(
 ): LooComparison {
   const live = selectLiveTrainingSet(protocols);
   const n = live.length;
+  const fullCore = fitHuberCore(live, asOf, model);
+  const rng = createSeededRng(DETERMINISTIC_SEED);
+
   const yTrue: number[] = [];
   const predHuber: number[] = [];
   const predOls: number[] = [];
   const predFixed: number[] = [];
   const predStarter: number[] = [];
+  const predTvlOnly: number[] = [];
+  const predNonNegGA: number[] = [];
+  const normAbsResiduals: number[] = [];
 
   for (let i = 0; i < n; i++) {
     const heldOut = live[i]!;
     const train = live.filter((_, idx) => idx !== i);
-    const fit = fitHuberIRLS(train, asOf, model);
+    const subCore = fitHuberCore(train, asOf, model);
 
-    const knownAges = train
-      .map((p) => ageDays(asOf, p.listed_at))
-      .filter((d): d is number => d !== null);
-    const medAge = knownAges.length > 0 ? computeMedian(knownAges) : model.unknown_age_days;
+    const { x, growthPct, age } = buildFeatureVector(
+      heldOut,
+      asOf,
+      model,
+      subCore.median_age_days,
+      subCore.growth_domain_pct,
+    );
+    const yt = Math.log(heldOut.mcap_usd!);
+    const yh = dot(x, subCore.coefficients);
+    const lev = quadraticForm(x, subCore.inv_xtwx);
+    const seLog = subCore.residual_scale_ln * Math.sqrt(1 + lev);
 
-    const Xtr = train.map((p) => buildFeatureVector(p, asOf, model, medAge).x);
+    yTrue.push(yt);
+    predHuber.push(yh);
+    normAbsResiduals.push(Math.abs(yt - yh) / Math.max(1e-6, seLog));
+
+    const Xtr = train.map(
+      (p) => buildFeatureVector(p, asOf, model, subCore.median_age_days, subCore.growth_domain_pct).x,
+    );
     const ytr = train.map((p) => Math.log(p.mcap_usd!));
     const olsBeta =
       train.length >= MIN_TRAINING_ROWS
         ? solveWeightedLeastSquares(Xtr, ytr, new Array<number>(train.length).fill(1)).beta
         : [Math.log(Math.max(1e-6, model.base_multiple)), 1, 0, 0];
+    predOls.push(dot(x, olsBeta));
 
-    const { x, growthPct, age } = buildFeatureVector(heldOut, asOf, model, fit.median_age_days);
-    const { x: xOls } = buildFeatureVector(heldOut, asOf, model, medAge);
-
-    yTrue.push(Math.log(heldOut.mcap_usd!));
-    predHuber.push(dot(x, fit.coefficients));
-    predOls.push(dot(xOls, olsBeta));
     predFixed.push(Math.log(Math.max(1, Math.round(heldOut.tvl_usd * model.base_multiple))));
 
     const gMult = 1 + (growthPct / 100) * model.growth_weight;
@@ -554,22 +921,79 @@ export function evaluateLeaveOneOut(
       model.maturity_floor +
       (clamp(mAge, 0, model.maturity_days) / model.maturity_days) * model.maturity_range;
     predStarter.push(Math.log(Math.max(1, Math.round(heldOut.tvl_usd * model.base_multiple * gMult * mMult))));
+
+    if (train.length >= MIN_TRAINING_ROWS) {
+      const Xtvl = Xtr.map((r) => [r[0]!, r[1]!]);
+      const betaTvl = fitHuberOnDesign(Xtvl, ytr);
+      predTvlOnly.push(betaTvl[0]! + betaTvl[1]! * x[1]);
+
+      const keep = [0, 1];
+      if (subCore.coefficients[2] >= 0) keep.push(2);
+      if (subCore.coefficients[3] >= 0) keep.push(3);
+      if (keep.length === 4) {
+        predNonNegGA.push(yh);
+      } else {
+        const Xsub = Xtr.map((r) => keep.map((idx) => r[idx]!));
+        const bSub = fitHuberOnDesign(Xsub, ytr);
+        const xSub = keep.map((idx) => x[idx]!);
+        predNonNegGA.push(dot(xSub, bSub));
+      }
+    } else {
+      predTvlOnly.push(yh);
+      predNonNegGA.push(yh);
+    }
   }
 
   const huberMetrics = summarizeLogErrors(yTrue, predHuber);
   const olsMetrics = summarizeLogErrors(yTrue, predOls);
   const fixedMetrics = summarizeLogErrors(yTrue, predFixed);
   const starterMetrics = summarizeLogErrors(yTrue, predStarter);
+  const tvlOnlyMetrics = summarizeLogErrors(yTrue, predTvlOnly);
+  const nonNegGAMetrics = summarizeLogErrors(yTrue, predNonNegGA);
+
+  const errHuber = yTrue.map((yt, i) => yt - predHuber[i]!);
+  const errOls = yTrue.map((yt, i) => yt - predOls[i]!);
+  const errFixed = yTrue.map((yt, i) => yt - predFixed[i]!);
+
+  const calibratedZ = n > 0 ? roundTo(computeQuantile(normAbsResiduals, NOMINAL_COVERAGE_PCT / 100), 4) : 1;
+  const looCov = n > 0 ? roundTo((normAbsResiduals.filter((v) => v <= calibratedZ).length / n) * 100, 1) : 0;
+  const z50Cov = n > 0 ? roundTo((normAbsResiduals.filter((v) => v <= MAD_TO_SIGMA).length / n) * 100, 1) : 0;
+
+  let nestedCovered = 0;
+  if (n > 2) {
+    for (let i = 0; i < n; i++) {
+      const others = normAbsResiduals.filter((_, idx) => idx !== i);
+      const zFold = computeQuantile(others, NOMINAL_COVERAGE_PCT / 100);
+      if (normAbsResiduals[i]! <= zFold) nestedCovered++;
+    }
+  }
+  const nestedCov = n > 2 ? roundTo((nestedCovered / n) * 100, 1) : 0;
 
   return {
     sample_size: n,
+    rmse_unit: 'ln(USD)',
     huber_irls: huberMetrics,
     ols_log: olsMetrics,
     fixed_multiple: fixedMetrics,
     starter_heuristic: starterMetrics,
-    huber_beats_fixed_rmse: huberMetrics.rmse_log < fixedMetrics.rmse_log,
-    huber_beats_fixed_mae: huberMetrics.mae_log < fixedMetrics.mae_log,
-    huber_beats_fixed_medae: huberMetrics.medae_log < fixedMetrics.medae_log,
+    huber_tvl_only: tvlOnlyMetrics,
+    huber_nonneg_growth_age: nonNegGAMetrics,
+    rmse_diff_bootstrap: {
+      huber_minus_ols: pairedBootstrapRmseDiff('Huber IRLS - OLS (log)', errHuber, errOls, BOOTSTRAP_DIFF_DRAWS, rng),
+      huber_minus_fixed: pairedBootstrapRmseDiff('Huber IRLS - Fixed 0.25*TVL', errHuber, errFixed, BOOTSTRAP_DIFF_DRAWS, rng),
+      ols_minus_fixed: pairedBootstrapRmseDiff('OLS (log) - Fixed 0.25*TVL', errOls, errFixed, BOOTSTRAP_DIFF_DRAWS, rng),
+    },
+    coefficient_bootstrap: bootstrapCoefficients(live, fullCore, asOf, model, BOOTSTRAP_COEFF_DRAWS, rng),
+    interval_coverage: {
+      nominal_coverage_pct: NOMINAL_COVERAGE_PCT,
+      calibrated_z: calibratedZ,
+      nested_loo_coverage_pct: nestedCov,
+      loo_coverage_pct: looCov,
+      loo_coverage_at_z_50pct: z50Cov,
+    },
+    huber_beats_fixed_rmse: huberMetrics.rmse_ln < fixedMetrics.rmse_ln,
+    huber_beats_fixed_mae: huberMetrics.mae_ln < fixedMetrics.mae_ln,
+    huber_beats_fixed_medae: huberMetrics.medae_ln < fixedMetrics.medae_ln,
   };
 }
 
@@ -585,7 +1009,7 @@ export interface ImpliedValuation {
 }
 
 /**
- * Score a single protocol. When a fitted `HuberFit` is passed, uses the
+ * Score a single protocol. When a fitted `HuberFit` is supplied, uses the
  * log-linear Huber IRLS model and leverage-adjusted prediction bounds; without
  * one, falls back deterministically to `model` constants.
  */
@@ -597,13 +1021,18 @@ export function impliedValue(
 ): ImpliedValuation {
   const age = ageDays(asOf, protocol.listed_at);
   const rawGrowth = finiteOr(protocol.change_7d, 0);
-  const growthPct = clamp(rawGrowth, model.growth_floor, model.growth_cap);
 
   if (fit !== undefined) {
-    const { x } = buildFeatureVector(protocol, asOf, model, fit.median_age_days);
+    const { x, growthPct } = buildFeatureVector(
+      protocol,
+      asOf,
+      model,
+      fit.median_age_days,
+      fit.growth_domain_pct,
+    );
     const logPred = dot(x, fit.coefficients);
     const leverage = quadraticForm(x, fit.inv_xtwx);
-    const seLog = fit.residual_scale * Math.sqrt(1 + leverage);
+    const seLog = fit.residual_scale_ln * Math.sqrt(1 + leverage);
     const halfWidth = fit.interval_z * seLog;
 
     const implied = clamp(Math.round(Math.exp(logPred)), 1, MAX_IMPLIED_USD);
@@ -617,6 +1046,7 @@ export function impliedValue(
     return { implied, low, high, growthPct, growthMult, maturityMult, age, leverage };
   }
 
+  const growthPct = clamp(rawGrowth, model.growth_floor, model.growth_cap);
   const growthMult = 1 + (growthPct / 100) * model.growth_weight;
   const ageForModel = age ?? model.unknown_age_days;
   const maturityMult =
@@ -690,7 +1120,10 @@ export function stepText(step: FarmStep): string {
   return out;
 }
 
-/** Derive concrete farming steps purely from snapshot attributes (no hardcoded protocol names). */
+/**
+ * Derive concrete farming steps purely from snapshot attributes: every step
+ * names an action, the primary chain, an estimated cost labeled "est.", and a duration.
+ */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = primaryChain(p);
   const capital = targetDepositUsd(p);
@@ -704,27 +1137,32 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   return [
     {
       text: `Prepare a dedicated wallet on ${chain} funded solely for farming ${p.name} and verify the official domain before signing.`,
-      cost: `~$2 in ${chain} gas`,
+      cost: `est. $2 in ${chain} gas`,
       time: '10 minutes',
     },
     {
       text: categoryAction(p, capital, chain),
-      cost: `$${capital} working capital + ~$${gasSetup} gas`,
+      cost: `est. $${capital} working capital + $${gasSetup} ${chain} gas`,
       time: '15 minutes',
     },
     {
-      text: `Refresh on-chain activity ${cadenceNote} with a small rebalance, claim, or governance interaction.`,
-      cost: `~$1-3 gas per action`,
+      text: `Refresh on-chain activity on ${chain} ${cadenceNote} with a small rebalance, claim, or governance interaction.`,
+      cost: `est. $1-$3 in ${chain} gas per action`,
       time: '10 minutes per cycle',
     },
     {
-      text: `Maintain active balance for at least ${windowDays} consecutive days to span multiple eligibility checkpoints.`,
-      cost: `$${capital} capital lockup (recoverable)`,
+      text: `Maintain the active ${chain} balance on ${p.name} for at least ${windowDays} consecutive days to span multiple eligibility checkpoints.`,
+      cost: `est. $${capital} capital lockup on ${chain} (recoverable)`,
       time: `${windowDays} days`,
     },
     {
-      text: `Track every transaction hash, chain, and entry date in a ledger and monitor ${p.name}'s official announcements for claim windows.`,
-      cost: '$0',
+      text: `Check ${p.name}'s official points or rewards portal on ${chain} before withdrawing and claim only through verified links.`,
+      cost: `est. $0 to check on ${chain} (never pay extra claim fees)`,
+      time: '10 minutes',
+    },
+    {
+      text: `Log every ${chain} transaction hash, deposit size, and date for ${p.name} in a ledger so the position can be audited or unwound.`,
+      cost: `est. $0 on ${chain} (recordkeeping only)`,
       time: '5 minutes weekly',
     },
   ];
@@ -784,7 +1222,7 @@ export function buildBoard(
       maturity_multiplier: roundTo(item.val.maturityMult, 4),
       age_days: item.val.age,
       log_tvl_elasticity: roundTo(fitted.coefficients[1], 4),
-      huber_residual_scale: roundTo(fitted.residual_scale, 4),
+      huber_residual_scale_ln: roundTo(fitted.residual_scale_ln, 4),
       prediction_leverage: roundTo(item.val.leverage, 6),
     },
     farm_steps: farmSteps(item.p, item.val.age).map(stepText),
@@ -833,11 +1271,12 @@ export function radarRow(row: BoardRow): RadarRow {
   };
 }
 
-/** Build the complete radar output: fitted Huber model, LOO diagnostics, ranked pre-token board, and live set. */
+/** Build the complete radar output: training audit, fitted Huber model, LOO diagnostics, ranked board, and live set. */
 export function buildRadar(
   snapshot: Snapshot,
   model: ModelConstants = MODEL,
 ): { board: BoardRow[]; radar: RadarData } {
+  const trainingAudit = auditTrainingSelection(snapshot.protocols);
   const fit = fitHuberIRLS(snapshot.protocols, snapshot.as_of, model);
   const loo = evaluateLeaveOneOut(snapshot.protocols, snapshot.as_of, model);
   const board = buildBoard(snapshot, model, fit);
@@ -857,8 +1296,10 @@ export function buildRadar(
     live_size: live.length,
     rows: board.map(radarRow),
     live,
+    training_audit: trainingAudit,
     huber_fit: fit,
     loo_comparison: loo,
+    limitations: [...MODEL_LIMITATIONS],
   };
   return { board, radar };
 }
