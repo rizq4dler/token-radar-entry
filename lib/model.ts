@@ -202,6 +202,65 @@ export interface BoardRow {
   farm_steps: string[];
 }
 
+export interface FarmBudget {
+  capital_usd: number;
+  gas_usd: number;
+  hold_days: number;
+  active_minutes: number;
+  /** The launch reward is not in the snapshot: never invent one. */
+  reward: 'unknown';
+}
+
+export interface AccountingEntry {
+  slug: string;
+  name: string;
+  category: string | null;
+  tvl_usd: number;
+  reason: string;
+}
+
+export interface Accounting {
+  total_protocols: number;
+  tokened: number;
+  pre_token: number;
+  /** Board rows: watchlist (40) + below-floor early (160). */
+  watchlist_ranked: number;
+  below_floor_ranked: number;
+  below_floor_not_ranked: number;
+  above_floor_not_watchlist: number;
+  non_rankable_pre_token: number;
+  live_set_aside: number;
+  tokened_not_shown: number;
+  above_floor_not_watchlist_list: AccountingEntry[];
+  below_floor_not_ranked_list: AccountingEntry[];
+  non_rankable_list: AccountingEntry[];
+}
+
+export interface GroupedFoldMetrics {
+  label: string;
+  n: number;
+  huber_rmse_ln: number;
+  huber_r2_ln: number;
+  huber_within_2x_pct: number;
+  tvl_only_rmse_ln: number;
+  tvl_only_r2_ln: number;
+  tvl_only_within_2x_pct: number;
+}
+
+export interface ValidationReport {
+  /** Grouped cross-validation and pseudo-temporal splits. Both are
+   * distribution-shift tests: there is only one snapshot, so no
+   * walk-forward claim is possible. */
+  leave_category_out: { pooled: GroupedFoldMetrics; by_category: GroupedFoldMetrics[] };
+  pseudo_temporal: GroupedFoldMetrics[];
+  rank_stability: {
+    rankable_n: number;
+    spearman_rho_full_vs_tvl_only: number;
+    top40_overlap_full_vs_tvl_only: number;
+    top40_n: number;
+  };
+}
+
 export interface RadarRow {
   rank: number;
   slug: string;
@@ -223,6 +282,7 @@ export interface RadarRow {
   huber_residual_scale_ln: number | null;
   prediction_leverage: number | null;
   farm_steps: string[];
+  farm_budget: FarmBudget;
 }
 
 export interface LiveRow {
@@ -251,6 +311,10 @@ export interface RadarData {
   huber_fit?: HuberFit;
   loo_comparison?: LooComparison;
   limitations?: string[];
+  /** Runtime-computed accounting of all 758 snapshot protocols. */
+  accounting?: Accounting;
+  /** Grouped / pseudo-temporal validation, computed at build time. */
+  validation?: ValidationReport;
 }
 
 export interface BoardSummary {
@@ -1452,6 +1516,259 @@ export function radarRow(row: BoardRow): RadarRow {
     huber_residual_scale_ln: row.model.huber_residual_scale_ln ?? null,
     prediction_leverage: row.model.prediction_leverage ?? null,
     farm_steps: row.farm_steps,
+    farm_budget: farmBudgetFromRow(row),
+  };
+}
+
+/** Structured cost of the farm plan for one row, from the same sizing and
+ * gas inputs farmSteps uses. The reward is unknown: it is reported as
+ * unknown, never estimated. */
+export function farmBudget(p: SnapshotProtocol, age: number | null): FarmBudget {
+  const chain = primaryChain(p);
+  const gas = chainGasProfile(chain);
+  const { capital, holdDays, cycles } = positionSizing(p, age);
+  const totalGas = roundTo(
+    gas.setupGas + gas.coreGas + cycles * gas.weeklyGas + gas.exitGas,
+    2,
+  );
+  const activeMinutes = 10 + 15 + cycles * 10 + 5 + 10;
+  return {
+    capital_usd: capital,
+    gas_usd: totalGas,
+    hold_days: holdDays,
+    active_minutes: activeMinutes,
+    reward: 'unknown',
+  };
+}
+
+function farmBudgetFromRow(row: BoardRow): FarmBudget {
+  const proto: SnapshotProtocol = {
+    slug: row.slug,
+    name: row.name,
+    category: row.category,
+    chains: row.chains,
+    tvl_usd: row.tvl_usd,
+    change_7d: row.change_7d,
+    mcap_usd: row.mcap_usd,
+    listed_at: row.listed_at,
+    gecko_id: row.gecko_id,
+    symbol: row.symbol,
+  };
+  return farmBudget(proto, row.age_days);
+}
+
+/** Why a pre-token protocol is not ranked, from snapshot fields only.
+ * Name/category patterns mark bridges and wrapped/staked products; the
+ * label is a flag for the reader, not a verified fact about the token. */
+function notRankedReason(p: SnapshotProtocol): string {
+  if (p.category === 'CEX') return 'CEX';
+  if (VERSION_SUFFIX_RE.test(p.name)) return 'versioned sub-pool';
+  const hay = `${p.name} ${p.slug} ${p.category ?? ''}`.toLowerCase();
+  if (hay.includes('bridge')) return 'bridge product';
+  if (/(wrapped|staked|staking|lst|lrt|restak|sbtc|fbtc|wbtc|bgbtc|xbtc)/.test(hay)) {
+    return 'wrapped / staked product';
+  }
+  if ((p.category ?? '').toLowerCase().includes('liquid staking')) {
+    return 'liquid-staking product';
+  }
+  return 'not on the watchlist';
+}
+
+/** Account for every protocol in the snapshot, computed at build time.
+ * Identity: total = tokened + pre-token, and
+ * pre-token = watchlist_ranked + below_floor_ranked + below_floor_not_ranked
+ *   + above_floor_not_watchlist + non_rankable_pre_token. */
+export function buildAccounting(snapshot: Snapshot): Accounting {
+  const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
+  const boardSlugs = new Set<string>();
+  for (const slug of snapshot.watchlist) {
+    if (bySlug.has(slug)) boardSlugs.add(slug);
+  }
+  const early = snapshot.protocols
+    .filter((p) => !boardSlugs.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd)
+    .sort((a, b) => b.tvl_usd - a.tvl_usd || compareStrings(a.slug, b.slug))
+    .slice(0, EARLY_ROWS);
+  for (const p of early) boardSlugs.add(p.slug);
+
+  const tokened = snapshot.protocols.filter((p) => !isPreToken(p));
+  const preToken = snapshot.protocols.filter(isPreToken);
+  const rankable = preToken.filter(isRankable);
+  const aboveFloorNotWatchlist = rankable
+    .filter((p) => p.tvl_usd >= snapshot.floor_usd && !snapshot.watchlist.includes(p.slug))
+    .sort((a, b) => b.tvl_usd - a.tvl_usd || compareStrings(a.slug, b.slug));
+  const belowFloorNotRanked = rankable
+    .filter((p) => p.tvl_usd < snapshot.floor_usd && !boardSlugs.has(p.slug))
+    .sort((a, b) => b.tvl_usd - a.tvl_usd || compareStrings(a.slug, b.slug));
+  const nonRankable = preToken
+    .filter((p) => !isRankable(p))
+    .sort((a, b) => b.tvl_usd - a.tvl_usd || compareStrings(a.slug, b.slug));
+  const toEntry = (p: SnapshotProtocol): AccountingEntry => ({
+    slug: p.slug,
+    name: p.name,
+    category: p.category,
+    tvl_usd: p.tvl_usd,
+    reason: notRankedReason(p),
+  });
+
+  return {
+    total_protocols: snapshot.protocols.length,
+    tokened: tokened.length,
+    pre_token: preToken.length,
+    watchlist_ranked: snapshot.watchlist.filter((s) => boardSlugs.has(s)).length,
+    below_floor_ranked: early.length,
+    below_floor_not_ranked: belowFloorNotRanked.length,
+    above_floor_not_watchlist: aboveFloorNotWatchlist.length,
+    non_rankable_pre_token: nonRankable.length,
+    live_set_aside: LIVE_ROWS,
+    tokened_not_shown: tokened.length - LIVE_ROWS,
+    above_floor_not_watchlist_list: aboveFloorNotWatchlist.map(toEntry),
+    below_floor_not_ranked_list: belowFloorNotRanked.map(toEntry),
+    non_rankable_list: nonRankable.map(toEntry),
+  };
+}
+
+function groupedMetrics(
+  label: string,
+  pairs: Array<{ yt: number; ypHuber: number; ypTvl: number }>,
+): GroupedFoldMetrics {
+  const fold = (get: (p: { yt: number; ypHuber: number; ypTvl: number }) => { yt: number; yp: number }) => {
+    const rows = pairs.map((p) => get(p));
+    const n = rows.length;
+    const errs = rows.map((r) => r.yt - r.yp);
+    const rmse = Math.sqrt(errs.reduce((s, e) => s + e * e, 0) / Math.max(1, n));
+    const yMean = rows.reduce((s, r) => s + r.yt, 0) / Math.max(1, n);
+    const sst = rows.reduce((s, r) => s + (r.yt - yMean) ** 2, 0);
+    const sse = errs.reduce((s, e) => s + e * e, 0);
+    const w2 = (errs.filter((e) => Math.abs(e) <= Math.log(2)).length / Math.max(1, n)) * 100;
+    return { rmse: roundTo(rmse, 4), r2: roundTo(sst > 0 ? 1 - sse / sst : 0, 4), w2: roundTo(w2, 1) };
+  };
+  const h = fold((p) => ({ yt: p.yt, yp: p.ypHuber }));
+  const t = fold((p) => ({ yt: p.yt, yp: p.ypTvl }));
+  return {
+    label,
+    n: pairs.length,
+    huber_rmse_ln: h.rmse,
+    huber_r2_ln: h.r2,
+    huber_within_2x_pct: h.w2,
+    tvl_only_rmse_ln: t.rmse,
+    tvl_only_r2_ln: t.r2,
+    tvl_only_within_2x_pct: t.w2,
+  };
+}
+
+function fitTvlOnly(train: readonly SnapshotProtocol[]): { a: number; b: number } {
+  const xs = train.map((p) => Math.log(Math.max(1, p.tvl_usd)));
+  const ys = train.map((p) => Math.log(p.mcap_usd!));
+  const mx = xs.reduce((a, b) => a + b, 0) / xs.length;
+  const my = ys.reduce((a, b) => a + b, 0) / ys.length;
+  let num = 0;
+  let den = 0;
+  for (let i = 0; i < xs.length; i++) {
+    num += (xs[i]! - mx) * (ys[i]! - my);
+    den += (xs[i]! - mx) ** 2;
+  }
+  const b = den === 0 ? 0 : num / den;
+  return { a: my - b * mx, b };
+}
+
+/** Leave-category-out and pseudo-temporal (listed_at) validation for the
+ * full Huber model against a TVL-only log regression, plus rank stability
+ * of the board order between the two models. Labels say
+ * "distribution-shift test": with one snapshot there is no time dimension,
+ * so no walk-forward claim is made. */
+export function evaluateGroupedValidation(
+  protocols: readonly SnapshotProtocol[],
+  asOf: string,
+  model: ModelConstants = MODEL,
+): ValidationReport {
+  const live = selectLiveTrainingSet(protocols);
+  const predict = (
+    train: readonly SnapshotProtocol[],
+    test: readonly SnapshotProtocol[],
+  ): Array<{ yt: number; ypHuber: number; ypTvl: number }> => {
+    const fit = fitHuberIRLS(train, asOf, model, { skipCalibration: true });
+    const tvl = fitTvlOnly(train);
+    return test.map((p) => ({
+      yt: Math.log(p.mcap_usd!),
+      ypHuber: Math.log(
+        Math.max(1, impliedValue(p, asOf, model, fit).implied),
+      ),
+      ypTvl: tvl.a + tvl.b * Math.log(Math.max(1, p.tvl_usd)),
+    }));
+  };
+
+  const byCat = new Map<string, SnapshotProtocol[]>();
+  for (const p of live) {
+    const c = p.category ?? 'Other';
+    if (!byCat.has(c)) byCat.set(c, []);
+    byCat.get(c)!.push(p);
+  }
+  const byCategory: GroupedFoldMetrics[] = [];
+  const pooledPairs: Array<{ yt: number; ypHuber: number; ypTvl: number }> = [];
+  for (const [cat, test] of [...byCat.entries()].sort((a, b) => b[1].length - a[1].length)) {
+    if (test.length < 5) continue;
+    const train = live.filter((p) => (p.category ?? 'Other') !== cat);
+    const pairs = predict(train, test);
+    pooledPairs.push(...pairs);
+    byCategory.push(groupedMetrics(`leave-${cat}-out`, pairs));
+  }
+  const pooled = groupedMetrics('leave-category-out (pooled)', pooledPairs);
+
+  const dated = live
+    .filter((p) => p.listed_at)
+    .sort((a, b) => (a.listed_at! < b.listed_at! ? -1 : 1));
+  const pseudoTemporal: GroupedFoldMetrics[] = [];
+  for (const frac of [0.5, 0.7]) {
+    const cut = Math.floor(dated.length * frac);
+    const train = dated.slice(0, cut);
+    const test = dated.slice(cut);
+    const pairs = predict(train, test);
+    pseudoTemporal.push(
+      groupedMetrics(
+        `train oldest ${Math.round(frac * 100)}% (to ${train[train.length - 1]!.listed_at}), test newest`,
+        pairs,
+      ),
+    );
+  }
+
+  // Rank stability between the full Huber ranking and TVL-only on rankable.
+  const fullFit = fitHuberIRLS(protocols, asOf, model);
+  const tvlAll = fitTvlOnly(live);
+  const rankable = protocols.filter(isRankable);
+  const rankOf = (fn: (p: SnapshotProtocol) => number): Map<string, number> => {
+    const scored = rankable
+      .map((p) => ({ slug: p.slug, v: fn(p) }))
+      .sort((a, b) => b.v - a.v);
+    const m = new Map<string, number>();
+    scored.forEach((s, i) => m.set(s.slug, i + 1));
+    return m;
+  };
+  const fullRank = rankOf((p) => impliedValue(p, asOf, model, fullFit).implied);
+  const tvlRank = rankOf((p) => Math.exp(tvlAll.a + tvlAll.b * Math.log(Math.max(1, p.tvl_usd))));
+  const topFull = [...fullRank.entries()]
+    .filter(([, r]) => r <= 40)
+    .map(([s]) => s);
+  const topTvl = new Set(
+    [...tvlRank.entries()].filter(([, r]) => r <= 40).map(([s]) => s),
+  );
+  const n = rankable.length;
+  let d2 = 0;
+  for (const p of rankable) {
+    const a = fullRank.get(p.slug)!;
+    const b = tvlRank.get(p.slug)!;
+    d2 += (a - b) ** 2;
+  }
+  const rho = 1 - (6 * d2) / (n * (n * n - 1));
+
+  return {
+    leave_category_out: { pooled, by_category: byCategory },
+    pseudo_temporal: pseudoTemporal,
+    rank_stability: {
+      rankable_n: n,
+      spearman_rho_full_vs_tvl_only: roundTo(rho, 4),
+      top40_overlap_full_vs_tvl_only: topFull.filter((s) => topTvl.has(s)).length,
+      top40_n: 40,
+    },
   };
 }
 
@@ -1484,6 +1801,8 @@ export function buildRadar(
     huber_fit: fit,
     loo_comparison: loo,
     limitations: [...MODEL_LIMITATIONS],
+    accounting: buildAccounting(snapshot),
+    validation: evaluateGroupedValidation(snapshot.protocols, snapshot.as_of, model),
   };
   return { board, radar };
 }

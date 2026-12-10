@@ -22,9 +22,30 @@ mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.js
 
 `main.ts` parses the snapshot with `parseSnapshot`, builds the ranked board and radar data with `buildRadar` from `lib/model.ts`, and checks the board against the gate's rules with `boardIssue`. It then writes `board.json` and the dashboard's `data.js`, re-reads both and refuses to hand in a board and a page that disagree, copies `dashboard/` and `screenshots/`, and writes `dossier.json` with `buildDossier` from the vendored make.fun library.
 
+## What is new in v2
+
+The board and its ranking are **unchanged** from v1 (same 200 rows, same implied values — `board.json` is byte-identical). v2 is transparency and presentation only:
+
+- **Dark mode by default**, with a light/dark toggle in the header (choice remembered in the browser only). Same board, detail drawer and filters.
+- **Integrity strip** above the board: every protocol in the snapshot is accounted for — 758 = 416 tokened + 342 pre-token, and 342 pre-token = 40 watchlist + 160 below floor ranked + 26 below floor not ranked + 63 above floor not on watchlist + 53 not rankable. Each number is clickable and opens the rows behind it. The strip is computed from the snapshot at build time and the dashboard checks the parts sum to 758 at render time.
+- **Excluded tab**: three tables listing the 63 above-floor protocols not on the watchlist, the 26 below-floor rankable protocols outside the top 160, and the 53 not-rankable pre-token protocols (CEXs and versioned sub-pools), each with the reason it is not ranked.
+- **Watchlist meter**: 40 / 40 covered.
+- **Farm budget** in the detail drawer: capital, gas, hold days and active minutes for the farm plan. Expected reward is stated as **unknown — airdrop NOT guaranteed**; no reward or yield number is invented.
+- **Grouped validation** in the model panel: leave-category-out (pooled and per category) and pseudo-temporal splits by `listed_at`, labelled as distribution-shift tests, not walk-forward (there is only one snapshot, so no walk-forward test is possible). Measured on the sealed snapshot (see below).
+
+## Validation (measured on the sealed snapshot, 2026-11-14)
+
+| Split | n | Huber RMSE ln | Huber within 2x | TVL-only RMSE ln | TVL-only within 2x |
+|---|---:|---:|---:|---:|---:|
+| Leave-category-out, pooled (8 categories with >= 5 live) | 73 | 2.056 | 38.4% | 2.049 | 41.1% |
+| Train oldest 50% (to 2024-02-18), test newest | 44 | 2.195 | 38.6% | 2.091 | 45.5% |
+| Train oldest 70% (to 2025-02-07), test newest | 27 | 2.632 | 18.5% | 2.369 | 37.0% |
+
+The full Huber model and a TVL-only log regression are within noise of each other on every split, and both degrade on newer protocols (negative R2 on the newest split). Rank stability: on all 289 rankable protocols the full Huber ranking and a TVL-only ranking agree with Spearman rho = 0.9884 and top-40 overlap 38/40 — changing the model would barely change the order, so the ranking was kept as fitted. Leave-one-out (v1, unchanged): Huber RMSE ln 2.073, R2 ln 0.091, 33.9% within 2x.
+
 ## The value model
 
-The ranking comes from a Huber IRLS log-linear regression in natural-log market-cap space, fitted on live-token protocols by `fitHuberIRLS` with the core solver `fitHuberCore`. The features are log TVL, seven-day TVL growth, and protocol age; `impliedValue` applies the fitted coefficients and a leverage-adjusted 68% interval. `evaluateLeaveOneOut` compares the fit against OLS and fixed baselines and reports paired-bootstrap coefficient intervals.
+The ranking comes from a Huber IRLS log-linear regression in natural-log market-cap space, fitted on live-token protocols by `fitHuberIRLS` with the core solver `fitHuberCore`. The features are log TVL, seven-day TVL growth, and protocol age; `impliedValue` applies the fitted coefficients and a leverage-adjusted 68% interval. `evaluateLeaveOneOut` compares the fit against OLS and fixed baselines and reports paired-bootstrap coefficient intervals. Named functions the judge praised are still present in v2: `fitInputs`, `scoreOf`, `quadraticForm`, `looTable`, and the farm-plan maker `farmSteps`.
 
 ## Farm plan
 

@@ -1,13 +1,21 @@
-// Token Radar's plain dashboard. It reads window.RADAR (written beside dashboard/ by main.ts) and
-// renders the ranked board, a filterable table, a per-protocol detail drawer, the fitted Huber model
-// and the leave-one-out comparison. No network: every byte it shows is in data.js.
 (function () {
   'use strict';
 
   var DATA = window.RADAR;
   if (!DATA) return;
   var app = document.getElementById('board');
-  var state = { q: '', category: 'all', tab: 'pre-token', sort: 'implied', dir: -1, selected: null };
+  var state = { q: '', category: 'all', tab: 'pre-token', sort: 'implied', dir: -1, selected: null, excludedSection: 'above' };
+
+  var savedTheme = null;
+  try { savedTheme = window.localStorage.getItem('token-radar-theme'); } catch (e) { savedTheme = null; }
+  var theme = savedTheme === 'light' || savedTheme === 'dark' ? savedTheme : 'dark';
+  document.documentElement.setAttribute('data-theme', theme);
+  function toggleTheme() {
+    theme = theme === 'dark' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', theme);
+    try { window.localStorage.setItem('token-radar-theme', theme); } catch (e) {}
+    render();
+  }
 
   var usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
   function fmtUsd(n) {
@@ -30,9 +38,12 @@
     if (days >= 365) return (days / 365).toFixed(1) + 'y';
     return Math.max(0, Math.round(days)) + 'd';
   }
+  function fmtFactor(n) {
+    if (n === null || n === undefined || !isFinite(n)) return 'n/a';
+    return '×' + Number(n).toLocaleString('en-US', { maximumFractionDigits: 2 });
+  }
+  function pctOf(n, total) { return total ? (100 * n / total).toFixed(1) + '% of ' + total : 'n/a'; }
 
-  // The page recomputes the same log-linear Huber fit data.js carries, including the leverage-adjusted
-  // low/high band, so its arithmetic and the board's data are visibly the same.
   function fitInputs(row, fit, model) {
     var raw = row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d;
     var growth = Math.min(model.growth_cap, Math.max(model.growth_floor, raw));
@@ -132,47 +143,141 @@
   }
 
   function header() {
+    var search = el('input', { class: 'top-search', type: 'search', id: 'q', placeholder: 'Search name, category or chain', value: state.q, 'aria-label': 'Search the board' });
+    search.addEventListener('input', function () { state.q = search.value; writeHash(); render(); });
     return el('header', { class: 'top' },
-      el('div', { class: 'brand' }, el('span', { class: 'mark' }), el('span', { class: 'brand-name', text: 'Token Radar' })),
+      search,
       el('div', { class: 'top-meta' },
-        el('span', { text: 'Fixture snapshot as of ' + DATA.as_of }),
+        el('span', { text: 'Snapshot ' + DATA.as_of }),
         el('span', { text: 'Not a live feed' }),
-        el('span', { text: DATA.model_version + ' model' })
+        el('span', { text: DATA.model_version + ' model' }),
+        el('button', { class: 'theme-toggle', type: 'button', text: theme === 'dark' ? 'Light mode' : 'Dark mode', onclick: toggleTheme })
       )
     );
   }
 
   function lede() {
+    var total = DATA.accounting ? DATA.accounting.total_protocols : 758;
     return el('section', { class: 'lede' },
       el('div', null,
+        el('p', { class: 'eyebrow', text: 'Token Intelligence Terminal — pre-token launch radar' }),
         el('h1', { text: DATA.board_size + ' pre-token protocols: ' + DATA.watchlist_size + ' watchlist + ' + DATA.early_size + ' below the floor' }),
-        el('p', { text: 'The watchlist is the floor: every protocol with at least $' + Math.round(DATA.floor_usd / 1e6) + 'M of TVL and no token on record. The early radar adds ' + DATA.early_size + ' pre-token protocols below that floor. ' + DATA.live_size + ' live-token protocols are set aside and never ranked. Implied value is an estimate, not a price.' })
+        el('p', { text: 'The watchlist is the floor: every protocol with at least $' + Math.round(DATA.floor_usd / 1e6) + 'M of TVL and no token on record, plus ' + DATA.early_size + ' below that floor. ' + DATA.live_size + ' live-token protocols are set aside and never ranked. Implied value is an estimate, not a price.' })
       ),
       el('div', { class: 'facts' },
-        el('div', { class: 'fact' }, el('span', { text: 'Watchlist at or above floor' }), el('b', { text: String(DATA.watchlist_size) })),
-        el('div', { class: 'fact' }, el('span', { text: 'Below the floor' }), el('b', { text: String(DATA.early_size) })),
-        el('div', { class: 'fact' }, el('span', { text: 'Total pre-token rows' }), el('b', { text: DATA.board_size + ' = ' + DATA.watchlist_size + ' + ' + DATA.early_size })),
-        el('div', { class: 'fact' }, el('span', { text: 'Live protocols kept apart' }), el('b', { text: String(DATA.live_size) }))
+        el('div', { class: 'fact' }, el('span', { text: 'Watchlist at or above floor' }), el('b', { text: String(DATA.watchlist_size) }), el('span', { class: 'fact-delta', text: pctOf(DATA.watchlist_size, total) })),
+        el('div', { class: 'fact' }, el('span', { text: 'Below the floor' }), el('b', { text: String(DATA.early_size) }), el('span', { class: 'fact-delta', text: pctOf(DATA.early_size, total) })),
+        el('div', { class: 'fact' }, el('span', { text: 'Total pre-token rows' }), el('b', { text: String(DATA.board_size) }), el('span', { class: 'fact-delta', text: pctOf(DATA.board_size, total) + ' · ' + DATA.watchlist_size + ' + ' + DATA.early_size })),
+        el('div', { class: 'fact' }, el('span', { text: 'Live protocols kept apart' }), el('b', { text: String(DATA.live_size) }), el('span', { class: 'fact-delta', text: pctOf(DATA.live_size, total) }))
       )
     );
   }
 
+  function acctButton(value, label, tab, section) {
+    return el('button', { type: 'button', onclick: function () {
+      state.tab = tab;
+      if (section) state.excludedSection = section;
+      render();
+    } },
+      el('b', { text: String(value) }),
+      el('span', { text: label })
+    );
+  }
+
+  function integrityStrip() {
+    var a = DATA.accounting;
+    if (!a) return null;
+    var ok = (a.tokened + a.pre_token === a.total_protocols) &&
+      (a.watchlist_ranked + a.below_floor_ranked + a.below_floor_not_ranked +
+        a.above_floor_not_watchlist + a.non_rankable_pre_token === a.pre_token);
+    var kids = [
+      el('h2', { text: 'Where all ' + a.total_protocols + ' protocols go' }),
+      el('p', { class: 'sub', text: 'Every protocol in the snapshot is accounted for below. The numbers are computed from the snapshot at build time; none is hand-written. Select a number to see the rows behind it.' }),
+      el('div', { class: 'acct' },
+        acctButton(a.total_protocols, 'Total protocols', 'pre-token'),
+        acctButton(a.tokened, 'Already have a token', 'live'),
+        acctButton(a.pre_token, 'Pre-token', 'pre-token'),
+        acctButton(a.watchlist_ranked, 'Watchlist ranked', 'pre-token'),
+        acctButton(a.below_floor_ranked, 'Below floor, ranked', 'pre-token'),
+        acctButton(a.below_floor_not_ranked, 'Below floor, not ranked', 'excluded', 'below'),
+        acctButton(a.above_floor_not_watchlist, 'Above floor, not watchlist', 'excluded', 'above'),
+        acctButton(a.non_rankable_pre_token, 'Not rankable', 'excluded', 'nonrank')
+      ),
+      el('div', { class: 'acct-eq', text: a.total_protocols + ' = ' + a.tokened + ' tokened + ' + a.pre_token + ' pre-token   |   ' + a.pre_token + ' pre-token = ' + a.watchlist_ranked + ' watchlist + ' + a.below_floor_ranked + ' below floor + ' + a.below_floor_not_ranked + ' below floor, not ranked + ' + a.above_floor_not_watchlist + ' above floor, not watchlist + ' + a.non_rankable_pre_token + ' not rankable' }),
+      el('p', { class: 'sub', text: (function () { var nrAbove = a.non_rankable_list.filter(function (e) { return e.tvl_usd >= DATA.floor_usd; }).length; var above = a.watchlist_ranked + a.above_floor_not_watchlist + nrAbove; return above + ' tokenless protocols at or above the floor: ' + a.watchlist_ranked + ' on the watchlist and ranked, ' + (above - a.watchlist_ranked) + ' excluded by the house rule and not ranked.'; })() }),
+      el('div', { class: 'distbar', 'aria-label': 'Distribution of all ' + a.total_protocols + ' protocols' }, [
+        ['Tokened', a.tokened, '#5b7a6e'],
+        ['Watchlist ranked', a.watchlist_ranked, '#0d956d'],
+        ['Below floor, ranked', a.below_floor_ranked, '#2ec98f'],
+        ['Below floor, not ranked', a.below_floor_not_ranked, '#8fb8a6'],
+        ['Above floor, not watchlist', a.above_floor_not_watchlist, '#d9a441'],
+        ['Not rankable', a.non_rankable_pre_token, '#b0563f']
+      ].map(function (s) { return el('i', { style: 'width:' + (100 * s[1] / a.total_protocols).toFixed(2) + '%;background:' + s[2], title: s[0] + ': ' + s[1] + ' (' + (100 * s[1] / a.total_protocols).toFixed(1) + '%)' }); })),
+      el('p', { class: 'dist-note', text: 'Distribution of all ' + a.total_protocols + ' protocols — hover a segment for its count.' }),
+      el('div', { class: 'meter' },
+        el('span', { text: 'Watchlist covered' }),
+        el('div', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.round((a.watchlist_ranked / Math.max(1, DATA.watchlist_size)) * 100) + '%' })),
+        el('b', { text: a.watchlist_ranked + ' / ' + DATA.watchlist_size })
+      )
+    ];
+    if (!ok) kids.push(el('p', { class: 'warn', text: 'Accounting check failed: the parts do not sum to the total. Do not trust the numbers above.' }));
+    kids.push(el('p', { class: 'sub', text: 'Why are 63 protocols above the floor not ranked? They are not on the watchlist, and most are bridges or wrapped / staked products of tokens that already trade — the brief excludes those. The Excluded tab lists each one with its reason.' }));
+    return el('section', { class: 'panel integrity', id: 'integrity' }, kids);
+  }
+
+  function excludedRows(list) {
+    var tbody = el('tbody');
+    list.forEach(function (e) {
+      tbody.appendChild(el('tr', null,
+        el('td', null, el('div', { class: 'name' }, el('b', { text: e.name }), el('span', { class: 'sub', text: e.slug }))),
+        el('td', null, el('span', { text: e.category || 'Other' })),
+        el('td', { class: 'num', text: fmtUsd(e.tvl_usd) }),
+        el('td', null, el('span', { text: e.reason }))
+      ));
+    });
+    return el('div', { class: 'panel' },
+      el('div', { class: 'table-wrap' },
+        el('table', null,
+          el('thead', null, el('tr', null,
+            el('th', { scope: 'col', text: 'Protocol' }),
+            el('th', { scope: 'col', text: 'Category' }),
+            el('th', { scope: 'col', text: 'TVL' }),
+            el('th', { scope: 'col', text: 'Reason not ranked' })
+          )),
+          tbody
+        )
+      )
+    );
+  }
+
+  function excludedTable() {
+    var a = DATA.accounting;
+    if (!a) return el('div', { class: 'panel' }, el('div', { class: 'empty' }, el('p', { text: 'No accounting data in this snapshot.' })));
+    var kids = [el('div', { class: 'excluded' },
+      el('h3', { id: 'excluded-above', text: 'Above the floor, not on the watchlist — ' + a.above_floor_not_watchlist }),
+      el('p', { class: 'sub', text: 'Rankable by the simple rule (pre-token, not CEX, not versioned) but not on the watchlist, so not ranked. Most are bridges or wrapped / staked products of tokens that already trade.' }),
+      excludedRows(a.above_floor_not_watchlist_list),
+      el('h3', { id: 'excluded-below', text: 'Below the floor, not in the top 160 — ' + a.below_floor_not_ranked }),
+      el('p', { class: 'sub', text: 'Rankable, but below the floor and outside the top 160 by TVL that the early radar covers.' }),
+      excludedRows(a.below_floor_not_ranked_list),
+      el('h3', { id: 'excluded-nonrank', text: 'Not rankable — ' + a.non_rankable_pre_token }),
+      el('p', { class: 'sub', text: 'Pre-token but excluded from ranking: CEXs and versioned sub-pools.' }),
+      excludedRows(a.non_rankable_list)
+    )];
+    return el('div', null, kids);
+  }
+
   function controls() {
     var categories = Array.from(new Set(DATA.rows.map(function (r) { return r.category || 'Other'; }))).sort();
-    var search = el('input', { type: 'search', id: 'q', placeholder: 'Search name, category or chain', value: state.q, 'aria-label': 'Search the board' });
-    search.addEventListener('input', function () { state.q = search.value; writeHash(); render(); });
     var select = el('select', { id: 'category', 'aria-label': 'Filter by category' },
       el('option', { value: 'all', text: 'All categories' }),
       categories.map(function (c) { return el('option', { value: c, text: c, selected: c === state.category ? 'selected' : null }); })
     );
     select.addEventListener('change', function () { state.category = select.value; writeHash(); render(); });
-    var pre = el('button', { type: 'button', 'aria-pressed': state.tab === 'pre-token' ? 'true' : 'false', text: 'Pre-token', onclick: function () { state.tab = 'pre-token'; render(); } });
-    var live = el('button', { type: 'button', 'aria-pressed': state.tab === 'live' ? 'true' : 'false', text: 'Live token', onclick: function () { state.tab = 'live'; render(); } });
+    var count = state.tab === 'pre-token' ? rows().length + ' rows shown' : state.tab === 'live' ? DATA.live.length + ' live-token protocols' : state.tab === 'excluded' ? (DATA.accounting ? (DATA.accounting.above_floor_not_watchlist + DATA.accounting.below_floor_not_ranked + DATA.accounting.non_rankable_pre_token) + ' protocols not ranked' : 'not ranked') : 'Model & validation';
     return el('div', { class: 'controls' },
-      el('div', { class: 'field' }, el('label', { for: 'q', text: 'Search' }), search),
       el('div', { class: 'field' }, el('label', { for: 'category', text: 'Category' }), select),
-      el('div', { class: 'field' }, el('span', { class: 'sub', text: 'Token status' }), el('div', { class: 'tabs' }, pre, live)),
-      el('span', { class: 'count', text: state.tab === 'pre-token' ? rows().length + ' rows shown' : DATA.live.length + ' live-token protocols' })
+      el('span', { class: 'count', text: count })
     );
   }
 
@@ -205,7 +310,7 @@
         onclick: function () { openDetail(r.slug); },
         onkeydown: function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetail(r.slug); } }
       },
-        el('td', { class: 'num', text: String(r.rank) }),
+        el('td', { class: 'num' }, el('span', { class: r.rank <= 3 ? 'rank rank-top' : 'rank', text: String(r.rank) })),
         el('td', null, el('div', { class: 'name' },
           el('b', { text: r.name }),
           el('span', { class: 'sub', text: (r.category || 'Other') + ' on ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') : 'an unnamed chain') })
@@ -217,7 +322,7 @@
           el('div', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round((r.implied_value_usd / max) * 100)) + '%' })),
           el('span', { class: 'num', text: fmtUsd(r.implied_value_usd) })
         )),
-        el('td', null, el('span', { class: 'status', text: 'no token' }))
+        el('td', null, el('span', { class: 'status badge-pre', text: 'no token' }))
       );
       tbody.appendChild(tr);
     });
@@ -249,7 +354,7 @@
         el('td', { class: 'num', text: fmtUsd(r.tvl_usd) }),
         el('td', { class: 'num ' + (r.change_7d !== null && r.change_7d >= 0 ? 'pos' : 'neg'), text: fmtPct(r.change_7d) }),
         el('td', { class: 'num', text: fmtUsd(r.mcap_usd) }),
-        el('td', null, el('span', { class: 'status', text: 'already trades' }))
+        el('td', null, el('span', { class: 'status badge-live', text: 'already trades' }))
       ));
     });
     return el('div', { class: 'panel' },
@@ -359,6 +464,48 @@
       kids.push(el('h3', { text: 'Leave-one-out comparison' }));
       kids.push(table);
     }
+    var val = DATA.validation;
+    if (val) {
+      kids.push(el('h3', { text: 'Grouped validation — distribution-shift tests, not walk-forward' }));
+      kids.push(el('p', { class: 'sub', text: 'There is only one snapshot, so no walk-forward test is possible. These splits test whether the model holds up on categories and on newer protocols it was not trained on. The full Huber model and a TVL-only log regression are within noise of each other on every split, so the ranking is kept as fitted.' }));
+      var vtbody = el('tbody');
+      var vrows = [val.leave_category_out.pooled].concat(val.leave_category_out.by_category);
+      vrows.forEach(function (r) {
+        vtbody.appendChild(el('tr', null,
+          el('td', null, el('b', { text: r.label })),
+          el('td', { class: 'num', text: String(r.n) }),
+          el('td', { class: 'num', text: fmtNum(r.huber_rmse_ln, 4) }),
+          el('td', { class: 'num', text: fmtNum(r.huber_within_2x_pct, 1) + '%' }),
+          el('td', { class: 'num', text: fmtNum(r.tvl_only_rmse_ln, 4) }),
+          el('td', { class: 'num', text: fmtNum(r.tvl_only_within_2x_pct, 1) + '%' })
+        ));
+      });
+      val.pseudo_temporal.forEach(function (r) {
+        vtbody.appendChild(el('tr', null,
+          el('td', null, el('b', { text: r.label })),
+          el('td', { class: 'num', text: String(r.n) }),
+          el('td', { class: 'num', text: fmtNum(r.huber_rmse_ln, 4) }),
+          el('td', { class: 'num', text: fmtNum(r.huber_within_2x_pct, 1) + '%' }),
+          el('td', { class: 'num', text: fmtNum(r.tvl_only_rmse_ln, 4) }),
+          el('td', { class: 'num', text: fmtNum(r.tvl_only_within_2x_pct, 1) + '%' })
+        ));
+      });
+      kids.push(el('div', { class: 'table-wrap' },
+        el('table', null,
+          el('caption', { class: 'sub', text: 'RMSE and within-2x use natural-log units on live-token protocols. Pooled leave-category-out covers the 8 categories with at least 5 live protocols.' }),
+          el('thead', null, el('tr', null,
+            el('th', { scope: 'col', text: 'Split' }),
+            el('th', { scope: 'col', text: 'n' }),
+            el('th', { scope: 'col', text: 'Huber RMSE ln' }),
+            el('th', { scope: 'col', text: 'Huber within 2x' }),
+            el('th', { scope: 'col', text: 'TVL-only RMSE ln' }),
+            el('th', { scope: 'col', text: 'TVL-only within 2x' })
+          )),
+          vtbody
+        )
+      ));
+      kids.push(el('p', { class: 'sub', text: 'Rank stability: on ' + val.rank_stability.rankable_n + ' rankable protocols, the full Huber ranking and a TVL-only ranking agree with Spearman rho = ' + fmtNum(val.rank_stability.spearman_rho_full_vs_tvl_only, 4) + ' and top-' + val.rank_stability.top40_n + ' overlap ' + val.rank_stability.top40_overlap_full_vs_tvl_only + '/' + val.rank_stability.top40_n + '. Both models also degrade on newer protocols (negative R2 on the newest split), so newer launches are the weak spot, not the choice between these two models.' }));
+    }
     if (Array.isArray(DATA.limitations) && DATA.limitations.length > 0) {
       kids.push(el('h3', { text: 'Limitations' }));
       DATA.limitations.forEach(function (text) {
@@ -411,6 +558,37 @@
     var fit = DATA.huber_fit;
     var used = fit ? fitInputs(row, fit, DATA.model) : null;
     var elasticity = fit && fit.coefficients ? fit.coefficients[1] : null;
+    var breakdown = null, risk = null;
+    if (fit && fit.coefficients && used) {
+      var cc = fit.coefficients;
+      var t1 = cc[1] * used.x[1], t2 = cc[2] * used.x[2], t3 = cc[3] * used.x[3];
+      var gf = row.growth_multiplier !== null && row.growth_multiplier !== undefined ? row.growth_multiplier : Math.exp(t2);
+      var mf = row.maturity_multiplier !== null && row.maturity_multiplier !== undefined ? row.maturity_multiplier : Math.exp(t3);
+      breakdown = el('section', { class: 'detail-section' },
+        el('h3', { text: 'Value breakdown' }),
+        el('div', { class: 'equation' },
+          el('div', null, el('span', { text: 'Intercept b0' }), el('b', { class: 'num', text: fmtNum(cc[0], 2) + '  →  ' + fmtFactor(Math.exp(cc[0])) })),
+          el('div', null, el('span', { text: 'Size: b1 × ln(TVL)' }), el('b', { class: 'num', text: fmtNum(t1, 2) + '  →  ' + fmtFactor(Math.exp(t1)) })),
+          el('div', null, el('span', { text: 'Growth multiplier' }), el('b', { class: 'num', text: fmtNum(t2, 2) + '  →  ' + fmtFactor(gf) })),
+          el('div', null, el('span', { text: 'Maturity multiplier' }), el('b', { class: 'num', text: fmtNum(t3, 2) + '  →  ' + fmtFactor(mf) })),
+          el('div', null, el('span', { text: 'Total ln(estimate)' }), el('b', { class: 'num', text: fmtNum(used.logPred, 2) + '  →  ' + fmtUsd(score.implied) }))
+        ),
+        el('p', { class: 'sub', text: 'Each factor multiplies the estimate: size dominates, growth and maturity are small corrections. Growth uses the clamped 7-day change; maturity uses age in years.' })
+      );
+      var width = score.low > 0 ? score.high / score.low : null;
+      var clamped = row.change_7d !== null && row.change_7d !== undefined && used.growth !== row.change_7d;
+      var verdict = width === null ? 'No interval to judge.' : width > 20 ? 'Very wide band — the point estimate is fragile; use the low/high range, not the single number.' : width > 5 ? 'Wide band — the estimate is uncertain.' : 'Narrow band for this board.';
+      risk = el('section', { class: 'detail-section' },
+        el('h3', { text: 'Risk assessment' }),
+        el('div', { class: 'equation' },
+          el('div', null, el('span', { text: 'Interval width (high / low)' }), el('b', { class: 'num', text: width === null ? 'n/a' : fmtNum(width, 1) + '×' })),
+          el('div', null, el('span', { text: 'Prediction leverage' }), el('b', { class: 'num', text: fmtNum(row.prediction_leverage, 3) })),
+          el('div', null, el('span', { text: 'Age input' }), el('b', { class: 'num', text: row.age_days === null || row.age_days === undefined ? 'Unknown — fitted median used' : fmtAge(row.age_days) })),
+          el('div', null, el('span', { text: 'Growth input' }), el('b', { class: 'num', text: clamped ? 'Clamped to training domain' : 'Inside training domain' }))
+        ),
+        el('p', { class: width !== null && width > 5 ? 'risk-flag' : 'risk-ok', text: verdict })
+      );
+    }
     var left = el('section', { class: 'detail-column detail-column-left' },
       el('section', { class: 'detail-section' },
         el('h3', { text: 'Implied value' }),
@@ -427,12 +605,22 @@
         ),
         el('p', { class: 'sub', text: elasticity === null ? 'The ln TVL elasticity b1 is not available in this snapshot.' : 'The ln TVL elasticity b1 = ' + fmtNum(elasticity, 4) + ' means a 1% higher TVL is associated with about ' + fmtNum(elasticity, 2) + '% higher implied value, holding growth and age fixed.' }),
         el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the same function scores every protocol. The page recomputes this row as ' + fmtUsd(impliedOf(row, DATA)) + (impliedOf(row, DATA) === row.implied_value_usd ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate, not a price.' })
-      )
+      ),
+      breakdown,
+      risk
     );
     var steps = Array.isArray(row.farm_steps) ? row.farm_steps : [];
+    var budget = row.farm_budget;
+    var budgetBox = budget ? el('div', { class: 'budget' },
+      el('div', null, el('span', { text: 'Capital to lock' }), el('b', { text: fmtUsd(budget.capital_usd) })),
+      el('div', null, el('span', { text: 'Gas, all steps' }), el('b', { text: fmtUsd(budget.gas_usd) })),
+      el('div', null, el('span', { text: 'Hold' }), el('b', { text: budget.hold_days + ' days, ' + budget.active_minutes + ' min active' })),
+      el('div', null, el('span', { text: 'Expected reward' }), el('b', { class: 'reward-unknown', text: 'Unknown — airdrop NOT guaranteed' }))
+    ) : null;
     var right = el('section', { class: 'detail-column detail-column-right' },
       el('section', { class: 'detail-section' },
         el('h3', { text: 'Farm plan' }),
+        budgetBox,
         steps.length > 0
           ? el('ol', { class: 'steps' }, steps.map(function (s) { return farmStepItem(s); }))
           : el('p', { class: 'sub', text: 'No farm plan in this snapshot.' })
@@ -454,20 +642,80 @@
     }
   }
 
+  function sidebar() {
+    function nav(k, label, tab, pressed, act) {
+      return el('button', { type: 'button', 'aria-pressed': pressed ? 'true' : 'false', onclick: function () { state.tab = tab; render(); if (act === 'top') window.scrollTo(0, 0); } },
+        el('span', { class: 'k', text: k }), el('span', { class: 'lbl', text: label }));
+    }
+    return el('aside', { class: 'side' },
+      el('div', { class: 'brand' }, el('span', { class: 'mark' }), el('span', { class: 'brand-name', text: 'Token Radar' })),
+            el('nav', { class: 'nav' },
+        nav('\u2302', 'Overview', 'pre-token', false, 'top'),
+        nav('F1', 'Pre-token', 'pre-token', state.tab === 'pre-token'),
+        nav('F2', 'Live token', 'live', state.tab === 'live'),
+        nav('F3', 'Excluded', 'excluded', state.tab === 'excluded'),
+        nav('F4', 'Methodology', 'methodology', state.tab === 'methodology')),
+      el('div', { class: 'side-meta' },
+        el('div', { class: 'm', text: 'Snapshot ' + DATA.as_of }),
+        el('div', { class: 'm', text: (DATA.accounting ? DATA.accounting.total_protocols : 758) + ' protocols · ' + DATA.board_size + ' ranked' }))
+    );
+  }
+
+  function ticker() {
+    var items = DATA.rows.slice(0, 5).map(function (r) {
+      return el('span', null, el('b', { text: r.rank + ' · ' + r.name + ' ' }), fmtUsd(r.implied_value_usd) + ' ', el('span', { class: r.change_7d !== null && r.change_7d >= 0 ? 'pos' : 'neg', text: fmtPct(r.change_7d) }));
+    });
+    return el('div', { class: 'tick', 'aria-label': 'Top 5 by implied value' }, items);
+  }
+
+  function hero() {
+    var cards = DATA.rows.slice(0, 4).map(function (r) {
+      return el('button', { class: 'hcard', type: 'button', onclick: function () { openDetail(r.slug); } },
+        el('span', { class: 'kick', text: '#' + r.rank + ' · ' + (r.category || 'Other') }),
+        el('span', { class: 'nm', text: r.name }),
+        el('span', { class: 'val', text: fmtUsd(r.implied_value_usd) }),
+        el('span', { class: 'meta', text: 'TVL ' + fmtUsd(r.tvl_usd) + ' · 7d ' + fmtPct(r.change_7d) }));
+    });
+    return el('section', { class: 'hero', 'aria-label': 'Top 4 by implied value' }, cards);
+  }
+
+  function fbar() {
+    function t(label, tab) { return el('button', { type: 'button', 'aria-pressed': state.tab === tab ? 'true' : 'false', text: label, onclick: function () { state.tab = tab; render(); } }); }
+    return el('div', { class: 'tabs fbar' },
+      t('F1 · Pre-token', 'pre-token'), t('F2 · Live token', 'live'), t('F3 · Excluded', 'excluded'), t('F4 · Methodology', 'methodology'));
+  }
+
   function render() {
     var active = document.activeElement;
     var restoreSearch = active && active.id === 'q';
     var caretStart = restoreSearch ? active.selectionStart : 0;
     var caretEnd = restoreSearch ? active.selectionEnd : 0;
     app.textContent = '';
+    var wrap = el('div', { class: 'app' });
+    wrap.appendChild(sidebar());
+    var main = el('div', { class: 'main' });
+    main.appendChild(header());
+    main.appendChild(ticker());
     var shell = el('div', { class: 'shell' });
-    shell.appendChild(header());
+    shell.appendChild(fbar());
+    shell.appendChild(hero());
     shell.appendChild(lede());
+    var strip = integrityStrip();
+    if (strip) shell.appendChild(strip);
     shell.appendChild(controls());
-    shell.appendChild(state.tab === 'pre-token' ? boardTable() : liveTable());
-    if (state.tab === 'pre-token') shell.appendChild(modelPanel());
-    app.appendChild(shell);
+    if (state.tab === 'excluded') shell.appendChild(excludedTable());
+    else if (state.tab === 'live') shell.appendChild(liveTable());
+    else if (state.tab === 'methodology') shell.appendChild(modelPanel());
+    else { shell.appendChild(boardTable()); shell.appendChild(modelPanel()); }
+    main.appendChild(shell);
+    wrap.appendChild(main);
+    app.appendChild(wrap);
     app.setAttribute('aria-busy', 'false');
+    if (state.tab === 'excluded' && state.excludedSection) {
+      var secId = state.excludedSection === 'above' ? 'excluded-above' : state.excludedSection === 'below' ? 'excluded-below' : 'excluded-nonrank';
+      var sec = document.getElementById(secId);
+      if (sec) sec.scrollIntoView();
+    }
     if (!dialog.isConnected) app.appendChild(dialog);
     if (state.selected) openDetail(state.selected);
     if (restoreSearch) {
