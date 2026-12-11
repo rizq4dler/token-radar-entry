@@ -50,9 +50,12 @@ export const MODEL: ModelConstants = {
   unknown_age_days: 365,
 };
 
-export const MODEL_VERSION = 'huber-irls-v2';
+export const MODEL_VERSION = 'huber-odds-v3';
 export const EARLY_ROWS = 160;
 export const LIVE_ROWS = 24;
+/** Annual foregone-yield rate used ONLY for the farm break-even cost (an
+ * assumption, labelled in the dashboard/README — never a snapshot fact). */
+export const FOREGONE_YIELD_ANNUAL = 0.04;
 
 export interface FarmStep {
   text: string;
@@ -149,6 +152,51 @@ export interface IntervalCoverageReport {
   loo_coverage_at_z_50pct: number;
 }
 
+export interface OddsFit {
+  /** Logistic regression on the mature cohort (see selectOddsCohort). */
+  sample_size: number;
+  tokened: number;
+  pre_token: number;
+  base_rate: number;
+  /** [intercept, log_tvl, growth_fraction, log_age_years, log1p_chains] */
+  coefficients: [number, number, number, number, number];
+  /** Feature means used only for display; scoring uses raw features. */
+  feature_means: [number, number, number, number];
+  median_age_days: number;
+  growth_domain_pct: [number, number];
+  /** Age domain of the cohort, in days — scoring clamps age into this
+   * range so a protocol listed <12m ago is not extrapolated far outside
+   * the training domain (its log-age is floored at 12 months). */
+  age_domain_days: [number, number];
+  /** Cohort definition, so the reader can see what "12-month" means here. */
+  cohort_definition: string;
+  iterations: number;
+  converged: boolean;
+}
+
+export interface OddsFoldMetrics {
+  label: string;
+  n: number;
+  tokened: number;
+  base_rate: number;
+  auc: number;
+  brier: number;
+  brier_base_rate: number;
+  brier_tvl_only: number;
+  auc_tvl_only: number;
+  log_loss: number;
+  mean_predicted: number;
+}
+
+export interface OddsValidationReport {
+  /** Held-out folds. Like the value model, these are distribution-shift
+   * tests on one snapshot — never a walk-forward claim. */
+  leave_category_out: { pooled: OddsFoldMetrics; by_category: OddsFoldMetrics[] };
+  pseudo_temporal: OddsFoldMetrics[];
+  /** In-sample (full-cohort fit) numbers, labelled as such. */
+  in_sample: OddsFoldMetrics;
+}
+
 export interface LooComparison {
   sample_size: number;
   rmse_unit: 'ln(USD)';
@@ -186,9 +234,21 @@ export interface BoardRow {
   symbol: string | null;
   token_status: 'pre-token';
   age_days: number | null;
+  /** Expected value = Huber value-if-launched x launch odds. This is the
+   * ranking field: board.json is sorted descending by this value. */
   implied_value_usd: number;
   implied_low_usd: number;
   implied_high_usd: number;
+  /** Huber value if the token launches (before multiplying by odds). */
+  huber_implied_value_usd: number;
+  huber_implied_low_usd: number;
+  huber_implied_high_usd: number;
+  /** Peer-calibrated 12-month launch odds (cohort proxy, see OddsFit). */
+  launch_odds_12m: number;
+  /** Bootstrap (100 deterministic refits) rank range, 10th/90th pct, and median. */
+  bootstrap_rank_p10: number | null;
+  bootstrap_rank_p90: number | null;
+  bootstrap_rank_median: number | null;
   model: {
     base_multiple: number;
     growth_pct: number;
@@ -209,6 +269,16 @@ export interface FarmBudget {
   active_minutes: number;
   /** The launch reward is not in the snapshot: never invent one. */
   reward: 'unknown';
+  /** Capital locked + gas spent (outlay, not a loss — capital is returned on exit). */
+  total_outlay_usd: number;
+  /** Gas + foregone yield on locked capital at 4%/yr (assumption, see FOREGONE_YIELD_ANNUAL). */
+  foregone_yield_usd: number;
+  /** Reward a farmer must receive to break even on cost alone. */
+  break_even_reward_usd: number;
+  /** Break-even cost per active hour (cost side only; reward is unknown). */
+  cost_per_active_hour_usd: number;
+  verdict: 'cheap' | 'costed' | 'expensive';
+  verdict_text: string;
 }
 
 export interface AccountingEntry {
@@ -259,6 +329,15 @@ export interface ValidationReport {
     top40_overlap_full_vs_tvl_only: number;
     top40_n: number;
   };
+  /** Expected-value (Huber x odds) ranking vs the Huber-only and TVL-only rankings. */
+  rank_stability_expected?: {
+    rankable_n: number;
+    spearman_rho_expected_vs_huber: number;
+    top40_overlap_expected_vs_huber: number;
+    spearman_rho_expected_vs_tvl_only: number;
+    top40_overlap_expected_vs_tvl_only: number;
+    top40_n: number;
+  };
 }
 
 export interface RadarRow {
@@ -275,6 +354,13 @@ export interface RadarRow {
   implied_value_usd: number;
   implied_low_usd: number;
   implied_high_usd: number;
+  huber_implied_value_usd: number;
+  huber_implied_low_usd: number;
+  huber_implied_high_usd: number;
+  launch_odds_12m: number;
+  bootstrap_rank_p10: number | null;
+  bootstrap_rank_p90: number | null;
+  bootstrap_rank_median: number | null;
   growth_pct: number;
   growth_multiplier: number;
   maturity_multiplier: number;
@@ -310,6 +396,8 @@ export interface RadarData {
   training_audit?: TrainingAudit;
   huber_fit?: HuberFit;
   loo_comparison?: LooComparison;
+  odds_fit?: OddsFit;
+  odds_validation?: OddsValidationReport;
   limitations?: string[];
   /** Runtime-computed accounting of all 758 snapshot protocols. */
   accounting?: Accounting;
@@ -346,6 +434,8 @@ export const MODEL_LIMITATIONS: readonly string[] = [
   'The model has low explanatory power: in the leave-one-out test on live protocols, TVL carries most of the small signal with an R2 (ln) of about 0.09; Huber IRLS is only slightly better than the flat baseline (RMSE difference -0.16 ln, 95% CI -0.31 to -0.01), while seven-day growth and age are not statistically distinct from zero.',
   'Typical error is still wide: in the leave-one-out test only 33.9% of predictions fall within 2x, 45.8% within 3x, and 57.6% within 5x of the actual value, with a LOO RMSE of 2.07 ln units, so the 68% low/high range is an uncertainty indicator and not a price target.',
   'Training-data bias warning: parameters are fitted only on protocols that already have a token with positive mcap_usd (excluding CEX and versioned sub-pools); pre-token protocols may never launch a token or may launch with a different FDV structure.',
+  'Launch odds are a cohort proxy, not a verified launch-date probability: the snapshot carries no token launch date, so the odds model is fitted on protocols listed at least 12 months before the snapshot, with label = tokened by the snapshot date. A protocol listed less than 12 months ago is excluded from the odds fit (censored). Expected value = value-if-launched x odds.',
+  'Farm break-even uses a 4% annual foregone-yield assumption on locked capital (labelled, not a snapshot fact). The airdrop reward itself is unknown and never estimated: the farm verdict is a cost verdict only.',
 ];
 
 function compareStrings(a: string, b: string): number {
@@ -766,6 +856,351 @@ export function fitHuberIRLS(
     ...core,
     interval_z: calibratedZ,
     nominal_coverage_pct: NOMINAL_COVERAGE_PCT,
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Launch odds (v3)                                                    */
+/*                                                                     */
+/* The snapshot carries no token launch date, so a literal "launched   */
+/* within 12 months" label cannot be built without inventing a date.  */
+/* The honest, derivable proxy is a mature cohort: protocols listed    */
+/* at least 12 months before the snapshot, labelled tokened (=1) or    */
+/* pre-token (=0) by the snapshot date. That is P(tokened | listed     */
+/* >=12m ago, snapshot features) — NOT a verified 12-month launch      */
+/* probability. Age is NOT a deterministic separator here: both        */
+/* outcomes occur at every age >=12m, unlike the naive split           */
+/* (tokened & age<=12m vs pre-token & age>12m), which would make age   */
+/* perfectly separate the label and give a spurious AUC ~1.            */
+/* Features use snapshot fields only: log TVL, clamped 7d growth,     */
+/* log age in years, log(1+chain count). No category one-hot (too      */
+/* many thin categories for the cohort size); category is instead      */
+/* used as the leave-category-out validation split.                    */
+/* ------------------------------------------------------------------ */
+
+export const ODDS_COHORT_MIN_AGE_DAYS = 365;
+
+export function selectOddsCohort(protocols: readonly SnapshotProtocol[], asOf: string): SnapshotProtocol[] {
+  return protocols
+    .filter((p) => {
+      const age = ageDays(asOf, p.listed_at);
+      return (
+        age !== null &&
+        age >= ODDS_COHORT_MIN_AGE_DAYS &&
+        Number.isFinite(p.tvl_usd) &&
+        p.tvl_usd > 0 &&
+        p.category !== 'CEX' &&
+        !VERSION_SUFFIX_RE.test(p.name)
+      );
+    })
+    .sort((a, b) => compareStrings(a.slug, b.slug));
+}
+
+function oddsFeatureVector(
+  p: SnapshotProtocol,
+  asOf: string,
+  medianAgeDays: number,
+  growthDomainPct: readonly [number, number],
+  ageDomainDays: readonly [number, number] = [365, 3650],
+): [number, number, number, number, number] {
+  const age = ageDays(asOf, p.listed_at);
+  const ageDaysForModel = clamp(age ?? medianAgeDays, ageDomainDays[0], ageDomainDays[1]);
+  const rawGrowth = finiteOr(p.change_7d, 0);
+  const growthPct = clamp(
+    clamp(rawGrowth, MODEL.growth_floor, MODEL.growth_cap),
+    growthDomainPct[0],
+    growthDomainPct[1],
+  );
+  return [
+    1,
+    Math.log(Math.max(1, p.tvl_usd)),
+    growthPct / 100,
+    Math.log(Math.max(1, ageDaysForModel) / 365),
+    Math.log(1 + (p.chains?.length ?? 0)),
+  ];
+}
+
+function sigmoid(z: number): number {
+  if (z >= 0) return 1 / (1 + Math.exp(-z));
+  const e = Math.exp(z);
+  return e / (1 + e);
+}
+
+function fitLogisticCore(
+  train: readonly SnapshotProtocol[],
+  asOf: string,
+  medianAgeDays: number,
+  growthDomainPct: readonly [number, number],
+  ageDomainDays: readonly [number, number] = [365, 3650],
+): { coefficients: [number, number, number, number, number]; iterations: number; converged: boolean } {
+  const fallback: [number, number, number, number, number] = [0, 0, 0, 0, 0];
+  if (train.length < 20) return { coefficients: fallback, iterations: 0, converged: false };
+  const X = train.map((p) => oddsFeatureVector(p, asOf, medianAgeDays, growthDomainPct, ageDomainDays));
+  const y = train.map((p) => (isPreToken(p) ? 0 : 1));
+  const base = y.reduce((s, v) => s + v, 0) / y.length;
+  let beta = [Math.log(Math.max(1e-6, base / Math.max(1e-6, 1 - base))), 0, 0, 0, 0];
+  let converged = false;
+  let iterations = 0;
+  for (let iter = 1; iter <= 50; iter++) {
+    iterations = iter;
+    const pHat = X.map((xi) => sigmoid(dot(xi, beta)));
+    const grad = [0, 0, 0, 0, 0];
+    const hess = Array.from({ length: 5 }, () => new Array<number>(5).fill(0));
+    for (let i = 0; i < X.length; i++) {
+      const w = Math.max(1e-9, pHat[i]! * (1 - pHat[i]!));
+      const resid = y[i]! - pHat[i]!;
+      for (let j = 0; j < 5; j++) {
+        grad[j] += X[i]![j]! * resid;
+        for (let k = 0; k < 5; k++) hess[j]![k]! += w * X[i]![j]! * X[i]![k]!;
+      }
+    }
+    for (let j = 1; j < 5; j++) hess[j]![j]! += 1e-6;
+    let step: number[];
+    try {
+      step = solveLinearSystem(hess, grad);
+    } catch {
+      return { coefficients: beta as [number, number, number, number, number], iterations, converged: false };
+    }
+    // Damping: halve the step if it would jump too far (separation guard).
+    let scale = 1;
+    while (scale > 1 / 16 && Math.max(...step.map((v) => Math.abs(v))) * scale > 5) scale /= 2;
+    const next = beta.map((v, idx) => v + step[idx]! * scale);
+    const maxStep = Math.max(...next.map((v, idx) => Math.abs(v - beta[idx]!)));
+    beta = next;
+    if (maxStep < 1e-8) { converged = true; break; }
+  }
+  return {
+    coefficients: beta.map((v) => roundTo(v, 6)) as [number, number, number, number, number],
+    iterations,
+    converged,
+  };
+}
+
+/** Fit the odds logistic on the mature cohort. Returns null-ish fit (all-zero
+ * coefficients, sample_size 0) when the cohort is too small to fit honestly. */
+export function fitOdds(
+  protocols: readonly SnapshotProtocol[],
+  asOf: string,
+): OddsFit {
+  const cohort = selectOddsCohort(protocols, asOf);
+  const tokened = cohort.filter((p) => !isPreToken(p)).length;
+  const preToken = cohort.length - tokened;
+  const baseRate = cohort.length > 0 ? tokened / cohort.length : 0;
+  const knownAges = cohort.map((p) => ageDays(asOf, p.listed_at)).filter((d): d is number => d !== null);
+  const medianAgeDays = knownAges.length > 0 ? computeMedian(knownAges) : MODEL.unknown_age_days;
+  const clampedGrowths = cohort.map((p) => clamp(finiteOr(p.change_7d, 0), MODEL.growth_floor, MODEL.growth_cap));
+  const growthDomain: [number, number] =
+    clampedGrowths.length > 0
+      ? [roundTo(Math.min(...clampedGrowths), 4), roundTo(Math.max(...clampedGrowths), 4)]
+      : [MODEL.growth_floor, MODEL.growth_cap];
+  const featureMeans: [number, number, number, number] =
+    cohort.length > 0
+      ? ([
+          roundTo(cohort.reduce((s, p) => s + Math.log(Math.max(1, p.tvl_usd)), 0) / cohort.length, 4),
+          roundTo(cohort.reduce((s, p) => s + clamp(finiteOr(p.change_7d, 0), MODEL.growth_floor, MODEL.growth_cap) / 100, 0) / cohort.length, 4),
+          roundTo(cohort.reduce((s, p) => s + Math.log(Math.max(1, ageDays(asOf, p.listed_at) ?? medianAgeDays) / 365), 0) / cohort.length, 4),
+          roundTo(cohort.reduce((s, p) => s + Math.log(1 + (p.chains?.length ?? 0)), 0) / cohort.length, 4),
+        ] as [number, number, number, number])
+      : [0, 0, 0, 0];
+  const core = fitLogisticCore(cohort, asOf, medianAgeDays, growthDomain);
+  const maxAge = knownAges.length > 0 ? Math.max(...knownAges) : 365;
+  return {
+    sample_size: cohort.length,
+    tokened,
+    pre_token: preToken,
+    base_rate: roundTo(baseRate, 4),
+    coefficients: core.coefficients,
+    feature_means: featureMeans,
+    median_age_days: roundTo(medianAgeDays, 2),
+    growth_domain_pct: growthDomain,
+    age_domain_days: [365, maxAge],
+    cohort_definition:
+      'Mature cohort: listed_at known, age >= 365 days at snapshot, not CEX, not versioned; label = tokened by snapshot date (1) vs pre-token (0). This is P(tokened | listed >=12m ago), a cohort proxy — the snapshot has no token launch date, so a verified 12-month launch probability cannot be computed.',
+    iterations: core.iterations,
+    converged: core.converged,
+  };
+}
+
+export function launchOdds(p: SnapshotProtocol, asOf: string, oddsFit: OddsFit): number {
+  if (oddsFit.sample_size < 20) return oddsFit.base_rate;
+  const x = oddsFeatureVector(p, asOf, oddsFit.median_age_days, oddsFit.growth_domain_pct, oddsFit.age_domain_days);
+  return clamp(sigmoid(dot(x, oddsFit.coefficients)), 0.001, 0.999);
+}
+
+function oddsMetrics(label: string, pairs: Array<{ y: number; p: number; pTvl: number }>): OddsFoldMetrics {
+  const n = pairs.length;
+  const tokened = pairs.filter((r) => r.y === 1).length;
+  const baseRate = n > 0 ? tokened / n : 0;
+  const aucOf = (get: (r: { y: number; p: number; pTvl: number }) => number): number => {
+    const pos = pairs.filter((r) => r.y === 1);
+    const neg = pairs.filter((r) => r.y === 0);
+    if (pos.length === 0 || neg.length === 0) return 0.5;
+    let wins = 0;
+    for (const a of pos) for (const b of neg) {
+      const pa = get(a); const pb = get(b);
+      wins += pa > pb ? 1 : pa === pb ? 0.5 : 0;
+    }
+    return roundTo(wins / (pos.length * neg.length), 4);
+  };
+  const brier = (get: (r: { y: number; p: number; pTvl: number }) => number): number => {
+    if (n === 0) return 0;
+    return roundTo(pairs.reduce((s, r) => s + (get(r) - r.y) ** 2, 0) / n, 4);
+  };
+  const logLoss =
+    n === 0
+      ? 0
+      : roundTo(
+          -pairs.reduce((s, r) => {
+            const pc = clamp(r.p, 1e-9, 1 - 1e-9);
+            return s + (r.y === 1 ? Math.log(pc) : Math.log(1 - pc));
+          }, 0) / n,
+          4,
+        );
+  return {
+    label,
+    n,
+    tokened,
+    base_rate: roundTo(baseRate, 4),
+    auc: aucOf((r) => r.p),
+    brier: brier((r) => r.p),
+    brier_base_rate: roundTo(n > 0 ? pairs.reduce((s, r) => s + (baseRate - r.y) ** 2, 0) / n : 0, 4),
+    brier_tvl_only: brier((r) => r.pTvl),
+    auc_tvl_only: aucOf((r) => r.pTvl),
+    log_loss: logLoss,
+    mean_predicted: roundTo(n > 0 ? pairs.reduce((s, r) => s + r.p, 0) / n : 0, 4),
+  };
+}
+
+function fitTvlOnlyLogistic(
+  train: readonly SnapshotProtocol[],
+  asOf: string,
+): { a: number; b: number } {
+  // Intercept + log TVL only, fitted by the same Newton routine on a 2-feature design.
+  const X = train.map((p) => [1, Math.log(Math.max(1, p.tvl_usd))]);
+  const y = train.map((p) => (isPreToken(p) ? 0 : 1));
+  const base = y.length > 0 ? y.reduce((s, v) => s + v, 0) / y.length : 0.5;
+  let beta = [Math.log(Math.max(1e-6, base / Math.max(1e-6, 1 - base))), 0];
+  for (let iter = 0; iter < 50; iter++) {
+    const pHat = X.map((xi) => sigmoid(xi[0]! * beta[0]! + xi[1]! * beta[1]!));
+    const grad = [0, 0];
+    const hess = [[0, 0], [0, 0]];
+    for (let i = 0; i < X.length; i++) {
+      const w = Math.max(1e-9, pHat[i]! * (1 - pHat[i]!));
+      const resid = y[i]! - pHat[i]!;
+      for (let j = 0; j < 2; j++) {
+        grad[j] += X[i]![j]! * resid;
+        for (let k = 0; k < 2; k++) hess[j]![k]! += w * X[i]![j]! * X[i]![k]!;
+      }
+    }
+    hess[1]![1]! += 1e-6;
+    let step: number[];
+    try { step = solveLinearSystem(hess, grad); } catch { break; }
+    const next = beta.map((v, idx) => v + step[idx]!);
+    const maxStep = Math.max(...next.map((v, idx) => Math.abs(v - beta[idx]!)));
+    beta = next;
+    if (maxStep < 1e-8) break;
+  }
+  return { a: roundTo(beta[0]!, 6), b: roundTo(beta[1]!, 6) };
+}
+
+export function evaluateOddsValidation(
+  protocols: readonly SnapshotProtocol[],
+  asOf: string,
+): OddsValidationReport {
+  const cohort = selectOddsCohort(protocols, asOf);
+  const fullFit = fitOdds(protocols, asOf);
+  const predictPairs = (
+    train: readonly SnapshotProtocol[],
+    test: readonly SnapshotProtocol[],
+  ): Array<{ y: number; p: number; pTvl: number }> => {
+    const trainFit = fitOdds(train, asOf);
+    // fitOdds on a subset re-derives its own cohort (listed>=12m) — train is
+    // already a subset of the cohort, so this is the same set.
+    const tvl = fitTvlOnlyLogistic(train, asOf);
+    return test.map((p) => ({
+      y: isPreToken(p) ? 0 : 1,
+      p: launchOdds(p, asOf, trainFit),
+      pTvl: clamp(sigmoid(tvl.a + tvl.b * Math.log(Math.max(1, p.tvl_usd))), 0.001, 0.999),
+    }));
+  };
+  const tvlFull = fitTvlOnlyLogistic(cohort, asOf);
+  const inSample = oddsMetrics(
+    'in-sample (full cohort fit — not held out)',
+    cohort.map((p) => ({
+      y: isPreToken(p) ? 0 : 1,
+      p: launchOdds(p, asOf, fullFit),
+      pTvl: clamp(
+        sigmoid(tvlFull.a + tvlFull.b * Math.log(Math.max(1, p.tvl_usd))),
+        0.001,
+        0.999,
+      ),
+    })),
+  );
+  const byCat = new Map<string, SnapshotProtocol[]>();
+  for (const p of cohort) {
+    const c = p.category ?? 'Other';
+    if (!byCat.has(c)) byCat.set(c, []);
+    byCat.get(c)!.push(p);
+  }
+  const byCategory: OddsFoldMetrics[] = [];
+  const pooledPairs: Array<{ y: number; p: number; pTvl: number }> = [];
+  for (const [cat, test] of [...byCat.entries()].sort((a, b) => b[1].length - a[1].length)) {
+    if (test.length < 10) continue;
+    const train = cohort.filter((p) => (p.category ?? 'Other') !== cat);
+    if (train.length < 20) continue;
+    const pairs = predictPairs(train, test);
+    pooledPairs.push(...pairs);
+    byCategory.push(oddsMetrics(`leave-${cat}-out`, pairs));
+  }
+  const pooled = oddsMetrics('leave-category-out (pooled)', pooledPairs);
+  const dated = [...cohort].sort((a, b) => (a.listed_at! < b.listed_at! ? -1 : 1));
+  const pseudoTemporal: OddsFoldMetrics[] = [];
+  for (const frac of [0.5, 0.7]) {
+    const cut = Math.floor(dated.length * frac);
+    const train = dated.slice(0, cut);
+    const test = dated.slice(cut);
+    if (train.length < 20 || test.length === 0) continue;
+    pseudoTemporal.push(
+      oddsMetrics(
+        `train oldest ${Math.round(frac * 100)}% (to ${train[train.length - 1]!.listed_at}), test newest`,
+        predictPairs(train, test),
+      ),
+    );
+  }
+  return { leave_category_out: { pooled, by_category: byCategory }, pseudo_temporal: pseudoTemporal, in_sample: inSample };
+}
+
+export interface ExpectedValuation {
+  huber_implied: number;
+  huber_low: number;
+  huber_high: number;
+  odds: number;
+  expected: number;
+  expected_low: number;
+  expected_high: number;
+}
+
+/** Expected launch value = Huber value-if-launched x launch odds. */
+export function expectedValue(
+  protocol: SnapshotProtocol,
+  asOf: string,
+  model: ModelConstants,
+  huberFit: HuberFit,
+  oddsFit: OddsFit,
+): ExpectedValuation {
+  const huber = impliedValue(protocol, asOf, model, huberFit);
+  const odds = launchOdds(protocol, asOf, oddsFit);
+  const expected = clamp(Math.round(huber.implied * odds), 1, MAX_IMPLIED_USD);
+  const expectedLow = clamp(Math.round(huber.low * odds), 1, expected);
+  const expectedHigh = clamp(Math.round(huber.high * odds), expected, MAX_IMPLIED_USD);
+  return {
+    huber_implied: huber.implied,
+    huber_low: huber.low,
+    huber_high: huber.high,
+    odds: roundTo(odds, 4),
+    expected,
+    expected_low: expectedLow,
+    expected_high: expectedHigh,
   };
 }
 
@@ -1411,13 +1846,19 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   ];
 }
 
-/** Build the ranked pre-token board covering the entire watchlist plus top early pre-token protocols below the floor. */
+/** Build the ranked pre-token board covering the entire watchlist plus top early pre-token protocols below the floor.
+ * Ranking is by EXPECTED value (Huber value-if-launched x launch odds);
+ * board.json's implied_value_usd IS that expected value, so the gate's
+ * sorted-by-implied check holds. The Huber value is kept alongside it. */
 export function buildBoard(
   snapshot: Snapshot,
   model: ModelConstants = MODEL,
   fit?: HuberFit,
+  oddsFit?: OddsFit,
+  bootstrapRanks?: Map<string, { p10: number; p90: number; median: number }>,
 ): BoardRow[] {
   const fitted = fit ?? fitHuberIRLS(snapshot.protocols, snapshot.as_of, model);
+  const odds = oddsFit ?? fitOdds(snapshot.protocols, snapshot.as_of);
   const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
   const selected = new Map<string, SnapshotProtocol>();
 
@@ -1434,42 +1875,113 @@ export function buildBoard(
 
   const scored = [...selected.values()].map((p) => ({
     p,
-    val: impliedValue(p, snapshot.as_of, model, fitted),
+    val: expectedValue(p, snapshot.as_of, model, fitted, odds),
   }));
 
   scored.sort(
-    (a, b) => b.val.implied - a.val.implied || compareStrings(a.p.slug, b.p.slug),
+    (a, b) => b.val.expected - a.val.expected || compareStrings(a.p.slug, b.p.slug),
   );
 
-  return scored.map((item, idx) => ({
-    rank: idx + 1,
-    slug: item.p.slug,
-    name: item.p.name,
-    category: item.p.category,
-    chains: item.p.chains,
-    tvl_usd: item.p.tvl_usd,
-    change_7d: item.p.change_7d,
-    mcap_usd: item.p.mcap_usd,
-    listed_at: item.p.listed_at,
-    gecko_id: item.p.gecko_id,
-    symbol: item.p.symbol,
-    token_status: 'pre-token',
-    age_days: item.val.age,
-    implied_value_usd: item.val.implied,
-    implied_low_usd: item.val.low,
-    implied_high_usd: item.val.high,
-    model: {
-      base_multiple: model.base_multiple,
-      growth_pct: item.val.growthPct,
-      growth_multiplier: roundTo(item.val.growthMult, 4),
-      maturity_multiplier: roundTo(item.val.maturityMult, 4),
-      age_days: item.val.age,
-      log_tvl_elasticity: roundTo(fitted.coefficients[1], 4),
-      huber_residual_scale_ln: roundTo(fitted.residual_scale_ln, 4),
-      prediction_leverage: roundTo(item.val.leverage, 6),
-    },
-    farm_steps: farmSteps(item.p, item.val.age).map(stepText),
-  }));
+  return scored.map((item, idx) => {
+    const boot = bootstrapRanks?.get(item.p.slug);
+    const huber = impliedValue(item.p, snapshot.as_of, model, fitted);
+    return {
+      rank: idx + 1,
+      slug: item.p.slug,
+      name: item.p.name,
+      category: item.p.category,
+      chains: item.p.chains,
+      tvl_usd: item.p.tvl_usd,
+      change_7d: item.p.change_7d,
+      mcap_usd: item.p.mcap_usd,
+      listed_at: item.p.listed_at,
+      gecko_id: item.p.gecko_id,
+      symbol: item.p.symbol,
+      token_status: 'pre-token',
+      age_days: huber.age,
+      implied_value_usd: item.val.expected,
+      implied_low_usd: item.val.expected_low,
+      implied_high_usd: item.val.expected_high,
+      huber_implied_value_usd: item.val.huber_implied,
+      huber_implied_low_usd: item.val.huber_low,
+      huber_implied_high_usd: item.val.huber_high,
+      launch_odds_12m: item.val.odds,
+      bootstrap_rank_p10: boot ? boot.p10 : null,
+      bootstrap_rank_p90: boot ? boot.p90 : null,
+      bootstrap_rank_median: boot ? boot.median : null,
+      model: {
+        base_multiple: model.base_multiple,
+        growth_pct: huber.growthPct,
+        growth_multiplier: roundTo(huber.growthMult, 4),
+        maturity_multiplier: roundTo(huber.maturityMult, 4),
+        age_days: huber.age,
+        log_tvl_elasticity: roundTo(fitted.coefficients[1], 4),
+        huber_residual_scale_ln: roundTo(fitted.residual_scale_ln, 4),
+        prediction_leverage: roundTo(huber.leverage, 6),
+      },
+      farm_steps: farmSteps(item.p, huber.age).map(stepText),
+    };
+  });
+}
+
+/** Bootstrap rank ranges for the expected-value board: B deterministic
+ * refits of both the Huber value model (resampled live-token set) and the
+ * odds logistic (resampled mature cohort), re-scoring the board each time.
+ * Huber interval_z is held at the full-fit value inside the bootstrap
+ * (recalibrating z per draw would need a LOO per draw); the rank range
+ * therefore reflects sampling variation in the two fits, not interval
+ * calibration. Returns per-slug p10 / p90 / median rank. */
+export function bootstrapExpectedRanks(
+  snapshot: Snapshot,
+  model: ModelConstants = MODEL,
+  draws = 100,
+): Map<string, { p10: number; p90: number; median: number }> {
+  const rng = createSeededRng(DETERMINISTIC_SEED ^ 0x4f444453);
+  const live = selectLiveTrainingSet(snapshot.protocols);
+  const cohort = selectOddsCohort(snapshot.protocols, snapshot.as_of);
+  const fullHuber = fitHuberIRLS(snapshot.protocols, snapshot.as_of, model);
+  const fullOdds = fitOdds(snapshot.protocols, snapshot.as_of);
+  const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
+  const selected = new Map<string, SnapshotProtocol>();
+  for (const slug of snapshot.watchlist) {
+    const proto = bySlug.get(slug);
+    if (proto !== undefined) selected.set(slug, proto);
+  }
+  const early = snapshot.protocols
+    .filter((p) => !selected.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd)
+    .sort((a, b) => b.tvl_usd - a.tvl_usd || compareStrings(a.slug, b.slug))
+    .slice(0, EARLY_ROWS);
+  for (const p of early) selected.set(p.slug, p);
+  const boardProtocols = [...selected.values()];
+  const ranks = new Map<string, number[]>();
+  for (const p of boardProtocols) ranks.set(p.slug, []);
+  if (live.length < MIN_TRAINING_ROWS || cohort.length < 20) return new Map();
+  for (let b = 0; b < draws; b++) {
+    const liveDraw = new Array<SnapshotProtocol>(live.length);
+    for (let i = 0; i < live.length; i++) liveDraw[i] = live[Math.floor(rng() * live.length)]!;
+    const huberDraw = fitHuberCore(liveDraw, snapshot.as_of, model);
+    const huberFit: HuberFit = { ...huberDraw, interval_z: fullHuber.interval_z, nominal_coverage_pct: NOMINAL_COVERAGE_PCT };
+    const cohortDraw = new Array<SnapshotProtocol>(cohort.length);
+    for (let i = 0; i < cohort.length; i++) cohortDraw[i] = cohort[Math.floor(rng() * cohort.length)]!;
+    const knownAges = cohortDraw.map((p) => ageDays(snapshot.as_of, p.listed_at)).filter((d): d is number => d !== null);
+    const medianAge = knownAges.length > 0 ? computeMedian(knownAges) : fullOdds.median_age_days;
+    const oddsCore = fitLogisticCore(cohortDraw, snapshot.as_of, medianAge, fullOdds.growth_domain_pct, fullOdds.age_domain_days);
+    const oddsDraw: OddsFit = { ...fullOdds, coefficients: oddsCore.coefficients, iterations: oddsCore.iterations, converged: oddsCore.converged };
+    const scored = boardProtocols
+      .map((p) => ({ slug: p.slug, v: expectedValue(p, snapshot.as_of, model, huberFit, oddsDraw).expected }))
+      .sort((a, b) => b.v - a.v || compareStrings(a.slug, b.slug));
+    scored.forEach((s, idx) => ranks.get(s.slug)!.push(idx + 1));
+  }
+  const out = new Map<string, { p10: number; p90: number; median: number }>();
+  for (const [slug, arr] of ranks) {
+    const sorted = [...arr].sort((a, b) => a - b);
+    out.set(slug, {
+      p10: sorted[Math.floor(0.1 * (sorted.length - 1))]!,
+      p90: sorted[Math.floor(0.9 * (sorted.length - 1))]!,
+      median: computeMedian(sorted),
+    });
+  }
+  return out;
 }
 
 /** Live-token protocols sorted by market cap, kept strictly separate from pre-token rankings. */
@@ -1509,6 +2021,13 @@ export function radarRow(row: BoardRow): RadarRow {
     implied_value_usd: row.implied_value_usd,
     implied_low_usd: row.implied_low_usd,
     implied_high_usd: row.implied_high_usd,
+    huber_implied_value_usd: row.huber_implied_value_usd,
+    huber_implied_low_usd: row.huber_implied_low_usd,
+    huber_implied_high_usd: row.huber_implied_high_usd,
+    launch_odds_12m: row.launch_odds_12m,
+    bootstrap_rank_p10: row.bootstrap_rank_p10,
+    bootstrap_rank_p90: row.bootstrap_rank_p90,
+    bootstrap_rank_median: row.bootstrap_rank_median,
     growth_pct: row.model.growth_pct,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
@@ -1532,12 +2051,28 @@ export function farmBudget(p: SnapshotProtocol, age: number | null): FarmBudget 
     2,
   );
   const activeMinutes = 10 + 15 + cycles * 10 + 5 + 10;
+  const foregoneYield = roundTo(capital * FOREGONE_YIELD_ANNUAL * (holdDays / 365), 2);
+  const breakEven = roundTo(totalGas + foregoneYield, 2);
+  const costPerHour = roundTo(breakEven / Math.max(1, activeMinutes / 60), 2);
+  const verdict: FarmBudget['verdict'] = breakEven <= 10 ? 'cheap' : breakEven <= 25 ? 'costed' : 'expensive';
+  const verdictText =
+    verdict === 'cheap'
+      ? `Cheap to farm: break-even reward $${breakEven.toFixed(2)} (${fmtGasUsd(totalGas)} gas + $${foregoneYield.toFixed(2)} foregone yield at 4%/yr).`
+      : verdict === 'costed'
+        ? `Costed farm: break-even reward $${breakEven.toFixed(2)} (${fmtGasUsd(totalGas)} gas + $${foregoneYield.toFixed(2)} foregone yield at 4%/yr).`
+        : `Expensive farm: break-even reward $${breakEven.toFixed(2)} (${fmtGasUsd(totalGas)} gas + $${foregoneYield.toFixed(2)} foregone yield at 4%/yr) — only farm if you already use this protocol.`;
   return {
     capital_usd: capital,
     gas_usd: totalGas,
     hold_days: holdDays,
     active_minutes: activeMinutes,
     reward: 'unknown',
+    total_outlay_usd: roundTo(capital + totalGas, 2),
+    foregone_yield_usd: foregoneYield,
+    break_even_reward_usd: breakEven,
+    cost_per_active_hour_usd: costPerHour,
+    verdict,
+    verdict_text: verdictText,
   };
 }
 
@@ -1680,6 +2215,8 @@ export function evaluateGroupedValidation(
   protocols: readonly SnapshotProtocol[],
   asOf: string,
   model: ModelConstants = MODEL,
+  huberFit?: HuberFit,
+  oddsFit?: OddsFit,
 ): ValidationReport {
   const live = selectLiveTrainingSet(protocols);
   const predict = (
@@ -1760,6 +2297,20 @@ export function evaluateGroupedValidation(
   }
   const rho = 1 - (6 * d2) / (n * (n * n - 1));
 
+  // Expected-value ranking vs Huber-only and vs TVL-only.
+  const huberForExpected = huberFit ?? fullFit;
+  const oddsForExpected = oddsFit ?? fitOdds(protocols, asOf);
+  const expectedRank = rankOf((p) => expectedValue(p, asOf, model, huberForExpected, oddsForExpected).expected);
+  const spearman = (a: Map<string, number>, b: Map<string, number>): number => {
+    let dd = 0;
+    for (const p of rankable) dd += (a.get(p.slug)! - b.get(p.slug)!) ** 2;
+    return roundTo(1 - (6 * dd) / (n * (n * n - 1)), 4);
+  };
+  const topSet = (m: Map<string, number>): Set<string> =>
+    new Set([...m.entries()].filter(([, r]) => r <= 40).map(([s]) => s));
+  const topExpected = topSet(expectedRank);
+  const topHuber = topSet(fullRank);
+
   return {
     leave_category_out: { pooled, by_category: byCategory },
     pseudo_temporal: pseudoTemporal,
@@ -1767,6 +2318,14 @@ export function evaluateGroupedValidation(
       rankable_n: n,
       spearman_rho_full_vs_tvl_only: roundTo(rho, 4),
       top40_overlap_full_vs_tvl_only: topFull.filter((s) => topTvl.has(s)).length,
+      top40_n: 40,
+    },
+    rank_stability_expected: {
+      rankable_n: n,
+      spearman_rho_expected_vs_huber: spearman(expectedRank, fullRank),
+      top40_overlap_expected_vs_huber: [...topExpected].filter((s) => topHuber.has(s)).length,
+      spearman_rho_expected_vs_tvl_only: spearman(expectedRank, tvlRank),
+      top40_overlap_expected_vs_tvl_only: [...topExpected].filter((s) => topTvl.has(s)).length,
       top40_n: 40,
     },
   };
@@ -1780,7 +2339,10 @@ export function buildRadar(
   const trainingAudit = auditTrainingSelection(snapshot.protocols);
   const fit = fitHuberIRLS(snapshot.protocols, snapshot.as_of, model);
   const loo = evaluateLeaveOneOut(snapshot.protocols, snapshot.as_of, model);
-  const board = buildBoard(snapshot, model, fit);
+  const oddsFit = fitOdds(snapshot.protocols, snapshot.as_of);
+  const oddsValidation = evaluateOddsValidation(snapshot.protocols, snapshot.as_of);
+  const bootstrap = bootstrapExpectedRanks(snapshot, model, 100);
+  const board = buildBoard(snapshot, model, fit, oddsFit, bootstrap);
   const live = liveRows(snapshot);
   const watchSet = new Set(snapshot.watchlist);
   const earlyCount = board.filter((r) => !watchSet.has(r.slug)).length;
@@ -1800,9 +2362,11 @@ export function buildRadar(
     training_audit: trainingAudit,
     huber_fit: fit,
     loo_comparison: loo,
+    odds_fit: oddsFit,
+    odds_validation: oddsValidation,
     limitations: [...MODEL_LIMITATIONS],
     accounting: buildAccounting(snapshot),
-    validation: evaluateGroupedValidation(snapshot.protocols, snapshot.as_of, model),
+    validation: evaluateGroupedValidation(snapshot.protocols, snapshot.as_of, model, fit, oddsFit),
   };
   return { board, radar };
 }

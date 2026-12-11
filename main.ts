@@ -93,8 +93,12 @@ if (mismatch !== null) {
 
 const fitSummary = radar.huber_fit;
 const looSummary = radar.loo_comparison;
+const oddsSummary = radar.odds_validation;
 process.stdout.write(
-  `token radar: fit n=${fitSummary?.sample_size ?? 'n/a'}, LOO RMSE ln=${looSummary ? looSummary.huber_irls.rmse_ln.toFixed(3) : 'n/a'}, interval_z=${fitSummary ? fitSummary.interval_z.toFixed(3) : 'n/a'}\n`,
+  `token radar: fit n=${fitSummary?.sample_size ?? 'n/a'}, LOO RMSE ln=${looSummary ? looSummary.huber_irls.rmse_ln.toFixed(3) : 'n/a'}, interval_z=${fitSummary ? fitSummary.interval_z.toFixed(3) : 'n/a'}\n` +
+    (oddsSummary
+      ? `token radar: odds cohort n=${radar.odds_fit?.sample_size ?? 'n/a'} (base rate ${radar.odds_fit?.base_rate ?? 'n/a'}), LCO AUC=${oddsSummary.leave_category_out.pooled.auc.toFixed(3)} Brier=${oddsSummary.leave_category_out.pooled.brier.toFixed(3)} (base ${oddsSummary.leave_category_out.pooled.brier_base_rate.toFixed(3)}, TVL-only Brier ${oddsSummary.leave_category_out.pooled.brier_tvl_only.toFixed(3)})\n`
+      : ''),
 );
 
 /** Copy one directory's regular files into `to`, skipping names that start with a dot. */
