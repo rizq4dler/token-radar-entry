@@ -52,3 +52,12 @@ the small difference is fold refit domain handling, stated not hidden.
 
 Readability and blind A/B v3-vs-v4 proxy tests were run with subagents;
 results are recorded in the session handoff, not claimed as judge evidence.
+
+Revision round: farm cost block (cheap/costed/expensive counts and
+break-even median, cost only, reward unknown) moved into the cover's
+bottom-left card from board data; odds card now states the
+pseudo-temporal caveat (odds Brier vs base rate, from
+odds_validation.pseudo_temporal) that it does not beat base rate.
+Dashboard source was compacted (whitespace and CSS variable names)
+and a few methodology sentences shortened so the dossier text fits
+whole under 65,536 bytes with no cut marker.
