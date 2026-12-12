@@ -24,6 +24,18 @@ mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.js
 
 `main.ts` parses the snapshot with `parseSnapshot`, builds the ranked board and radar data with `buildRadar` from `lib/model.ts`, and checks the board against the gate's rules with `boardIssue`. It then writes `board.json` and the dashboard's `data.js`, re-reads both and refuses to hand in a board and a page that disagree, copies `dashboard/` and `screenshots/`, and writes `dossier.json` with `buildDossier` from the vendored make.fun library.
 
+## What is new in v4
+
+Presentation and display-only evidence; the board is byte-identical to v3
+(`board.json` SHA256 `f72839e72f29c4cd7d023bf7e1ceb247c9d985c6323180b17e2c821cc4432975`).
+The dashboard opens with an evidence cover: 758 accounting lanes, a top-5
+board strip, token-odds leave-category-out validation against base rate and
+TVL-only, value validation stated honestly (TVL-only wins leave-one-out),
+value terms kept/out with bootstrap CIs, and farm cost with reward unknown.
+New `lib/odds_terms.ts` adds odds coefficient bootstrap CIs, drop-one-term
+ablation and a seeded placebo (rejected); only log age is distinct from
+zero. See V4_SUMMARY.md.
+
 ## What is new in v3
 
 - **Token odds (mature cohort).** A logistic model on the mature cohort — protocols listed at least 12 months before the snapshot, label = tokened by the snapshot date — with features log TVL, clamped 7-day growth, log age in years, and log(1+chain count). Age is clamped into the cohort domain (≥365 days) when scoring, so a protocol listed <12 months ago is not extrapolated far outside training. The snapshot carries no token launch date, so this is P(tokened | listed ≥12m ago), **not** a verified 12-month launch probability. Read it as a cohort proxy: the share of protocols of that age that are already tokened, not a forward launch probability for a protocol that is still pre-token.

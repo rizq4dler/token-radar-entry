@@ -17,6 +17,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSyn
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { boardIssue, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
+import { oddsTermEvidence } from './lib/odds_terms.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
@@ -52,7 +53,8 @@ if (issue !== null) {
 
 mkdirSync(out, { recursive: true });
 writeFileSync(join(out, 'board.json'), `${JSON.stringify({ rows: board })}\n`);
-writeFileSync(join(out, 'data.js'), dataScript(radar));
+const radarWithTerms = { ...radar, odds_terms: oddsTermEvidence(snapshot.protocols, snapshot.as_of) };
+writeFileSync(join(out, 'data.js'), dataScript(radarWithTerms as typeof radar));
 
 // Re-read the two files we just wrote and refuse to hand in a board and a dashboard that disagree:
 // same row count, the same slug order, the same rank and the same implied value in both.

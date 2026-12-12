@@ -680,6 +680,78 @@ return el('span', null, el('b', { text: r.rank + ' · ' + r.name + ' ' }), fmtUs
 });
 return el('div', { class: 'tick', 'aria-label': 'Top 5 by implied value' }, items);
 }
+function cover() {
+var a = DATA.accounting;
+var ov = DATA.odds_validation ? DATA.odds_validation.leave_category_out.pooled : null;
+var loo = DATA.loo_comparison;
+var kids = [];
+kids.push(el('div', { class: 'cv-head' },
+el('div', null,
+el('p', { class: 'cv-eyebrow', text: 'TOKEN LAUNCH RADAR · SNAPSHOT ' + DATA.as_of + ' · NOT A LIVE FEED' }),
+el('h1', { class: 'cv-title', text: 'Expected value = value if launched × token odds' }),
+el('p', { class: 'cv-sub', text: DATA.board_size + ' pre-token protocols ranked · watchlist ' + DATA.watchlist_size + '/' + DATA.watchlist_size + ' covered' })),
+el('div', { class: 'cv-big' }, el('b', { text: String(a ? a.total_protocols : 758) }), el('span', { text: 'protocols accounted' }))));
+if (a) {
+var lanes = [['Tokened', a.tokened], ['Watchlist ranked', a.watchlist_ranked], ['Below floor ranked', a.below_floor_ranked], ['Below floor not ranked', a.below_floor_not_ranked], ['Above floor not watchlist', a.above_floor_not_watchlist], ['Not rankable', a.non_rankable_pre_token]];
+kids.push(el('section', { class: 'cv-card' },
+el('h2', { class: 'cv-h', text: 'All ' + a.total_protocols + ' accounted: ' + a.tokened + ' tokened + ' + a.pre_token + ' pre-token' }),
+el('div', { class: 'cv-lanes' }, lanes.map(function (l) {
+return el('div', { class: 'cv-lane' }, el('b', { text: String(l[1]) }), el('span', { text: l[0] }));
+}))));
+}
+var top5 = DATA.rows.slice(0, 5);
+kids.push(el('section', { class: 'cv-card' },
+el('h2', { class: 'cv-h', text: 'Top 5 by expected value — select a row for its farm plan' }),
+el('div', { class: 'cv-board' }, top5.map(function (r) {
+return el('button', { class: 'cv-row', type: 'button', onclick: function () { openDetail(r.slug); } },
+el('span', { class: 'cv-rank', text: '#' + r.rank }),
+el('span', { class: 'cv-name', text: r.name }),
+el('span', { class: 'cv-val', text: fmtUsd(r.implied_value_usd) }),
+el('span', { class: 'cv-odds', text: 'odds ' + Math.round(r.launch_odds_12m * 100) + '%' }));
+}))));
+if (ov && DATA.odds_fit) {
+kids.push(el('section', { class: 'cv-card cv-odds-card' },
+el('h2', { class: 'cv-h', text: 'Token odds beat base rate and TVL-only — leave-category-out, pooled n=' + ov.n }),
+el('div', { class: 'cv-metrics' },
+el('div', { class: 'cv-metric' }, el('b', { text: fmtNum(ov.auc, 3) }), el('span', { text: 'AUC odds' })),
+el('div', { class: 'cv-metric' }, el('b', { text: fmtNum(ov.auc_tvl_only, 3) }), el('span', { text: 'AUC TVL-only' })),
+el('div', { class: 'cv-metric' }, el('b', { text: fmtNum(ov.brier, 3) }), el('span', { text: 'Brier odds · lower better' })),
+el('div', { class: 'cv-metric' }, el('b', { text: fmtNum(ov.brier_base_rate, 3) }), el('span', { text: 'Brier base rate' })),
+el('div', { class: 'cv-metric' }, el('b', { text: fmtNum(ov.brier_tvl_only, 3) }), el('span', { text: 'Brier TVL-only' }))),
+el('p', { class: 'cv-note', text: 'Mature cohort n=' + DATA.odds_fit.sample_size + ', base rate ' + fmtNum(DATA.odds_fit.base_rate, 3) + ' — cohort proxy P(tokened | listed ≥12m), not a launch date.' + (DATA.odds_terms ? ' Odds terms (bootstrap CI): only log_age distinct from zero; log_tvl, growth, chains not distinct. Seeded placebo rejected.' : '') })));
+}
+if (loo) {
+var terms = (loo.coefficient_bootstrap || []).filter(function (t) { return t.name !== 'intercept'; });
+var farmCounts = { cheap: 0, costed: 0, expensive: 0 };
+var bes = [];
+DATA.rows.forEach(function (r) {
+if (r.farm_budget) {
+if (farmCounts[r.farm_budget.verdict] !== undefined) farmCounts[r.farm_budget.verdict]++;
+if (isFinite(r.farm_budget.break_even_reward_usd)) bes.push(r.farm_budget.break_even_reward_usd);
+}
+});
+bes.sort(function (x, y) { return x - y; });
+var beMedian = bes.length ? bes[Math.floor(bes.length / 2)] : null;
+kids.push(el('div', { class: 'cv-two' },
+el('section', { class: 'cv-card' },
+el('h2', { class: 'cv-h', text: 'Value model, honestly: TVL-only wins' }),
+el('div', { class: 'cv-metrics cv-metrics-3' },
+el('div', { class: 'cv-metric' }, el('b', { text: fmtNum(loo.huber_irls.rmse_ln, 3) }), el('span', { text: 'Huber LOO RMSE ln, n=' + loo.sample_size })),
+el('div', { class: 'cv-metric' }, el('b', { text: fmtNum(loo.huber_tvl_only.rmse_ln, 3) }), el('span', { text: 'TVL-only RMSE ln' })),
+el('div', { class: 'cv-metric' }, el('b', { text: fmtNum(loo.huber_irls.within_2x_pct, 1) + '%' }), el('span', { text: 'within 2× · R² ' + fmtNum(loo.huber_irls.r2_ln, 3) }))),
+el('p', { class: 'cv-note', text: 'Interval check: nominal ' + loo.interval_coverage.nominal_coverage_pct + '% range covered ' + fmtNum(loo.interval_coverage.nested_loo_coverage_pct, 1) + '% nested leave-one-out.' })),
+el('section', { class: 'cv-card' },
+el('h2', { class: 'cv-h', text: 'Value terms: kept / out (bootstrap 95% CI)' }),
+el('div', { class: 'cv-terms' }, terms.map(function (t) {
+return el('div', { class: 'cv-term' },
+el('span', { class: t.distinct_from_zero_95pct ? 'cv-kept' : 'cv-out', text: t.distinct_from_zero_95pct ? 'KEPT' : 'OUT' }),
+el('span', { class: 'cv-term-name', text: t.name }),
+el('span', { class: 'cv-term-ci', text: fmtNum(t.estimate, 3) + ' [' + fmtNum(t.ci95_low, 2) + ', ' + fmtNum(t.ci95_high, 2) + ']' }));
+})),
+el('p', { class: 'cv-note', text: 'Farm cost only, reward unknown: cheap ' + farmCounts.cheap + ' · costed ' + farmCounts.costed + ' · expensive ' + farmCounts.expensive + ' · break-even median $' + fmtNum(beMedian, 2) + ' if a reward exists.' }))));
+}
+return el('section', { class: 'cover', 'aria-label': 'Evidence cover' }, kids);
+}
 function hero() {
 var cards = DATA.rows.slice(0, 4).map(function (r) {
 return el('button', { class: 'hcard', type: 'button', onclick: function () { openDetail(r.slug); } },
@@ -704,6 +776,7 @@ app.textContent = '';
 var wrap = el('div', { class: 'app' });
 wrap.appendChild(sidebar());
 var main = el('div', { class: 'main' });
+main.appendChild(cover());
 main.appendChild(header());
 main.appendChild(ticker());
 var shell = el('div', { class: 'shell' });
