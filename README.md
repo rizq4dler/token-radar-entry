@@ -24,6 +24,21 @@ mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.js
 
 `main.ts` parses the snapshot with `parseSnapshot`, builds the ranked board and radar data with `buildRadar` from `lib/model.ts`, and checks the board against the gate's rules with `boardIssue`. It then writes `board.json` and the dashboard's `data.js`, re-reads both and refuses to hand in a board and a page that disagree, copies `dashboard/` and `screenshots/`, and writes `dossier.json` with `buildDossier` from the vendored make.fun library.
 
+## What is new in v5
+
+Presentation only; the board is byte-identical to v3/v4
+(`board.json` SHA256 `f72839e72f29c4cd7d023bf7e1ceb247c9d985c6323180b17e2c821cc4432975`).
+v5 returns to the v3 terminal cover (search, ticker, top-4 cards, accounting
+infographics, ranked table) after the v4 evidence-poster cover scored lower
+on the dev judge (0.893219 vs v3 0.919694; intervals overlap, so this is a
+hypothesis, not proof). Added: a compact proof strip under the top-4 cards
+with leave-category-out odds AUC 0.705 vs TVL-only 0.480, Brier 0.218 vs
+base-rate 0.248, watchlist 40/40, and median farm break-even $10.19
+(cost only, reward unknown), all computed from `data.js` at render time;
+larger headline and card numbers; shorter lede. The dashboard source fits
+the dossier text cap whole (65,279 of 65,536 bytes, no cut marker).
+See V5_SUMMARY.md.
+
 ## What is new in v4
 
 Presentation and display-only evidence; the board is byte-identical to v3
