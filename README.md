@@ -24,30 +24,20 @@ mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.js
 
 `main.ts` parses the snapshot with `parseSnapshot`, builds the ranked board and radar data with `buildRadar` from `lib/model.ts`, and checks the board against the gate's rules with `boardIssue`. It then writes `board.json` and the dashboard's `data.js`, re-reads both and refuses to hand in a board and a page that disagree, copies `dashboard/` and `screenshots/`, and writes `dossier.json` with `buildDossier` from the vendored make.fun library.
 
-## What is new in v6
+## What is new in v7
 
-Cover hero is the validation duel: odds AUC 0.705 vs TVL-only 0.480
-(leave-category-out), lift top-quintile 1.46x vs base rate, capture@40
-18.4% of the tokened cohort, Brier 0.218 vs base 0.248, Spearman
-odds-vs-outcome 0.353. Ranking unchanged; the board is byte-identical
-to v3/v4/v5 (`board.json` SHA256
-`f72839e72f29c4cd7d023bf7e1ceb247c9d985c6323180b17e2c821cc4432975`).
-See V6_SUMMARY.md.
-
-## What was new in v5
-
-Presentation only; the board is byte-identical to v3/v4
-(`board.json` SHA256 `f72839e72f29c4cd7d023bf7e1ceb247c9d985c6323180b17e2c821cc4432975`).
-v5 returns to the v3 terminal cover (search, ticker, top-4 cards, accounting
-infographics, ranked table) after the v4 evidence-poster cover scored lower
-on the dev judge (0.893219 vs v3 0.919694; intervals overlap, so this is a
-hypothesis, not proof). Added: a compact proof strip under the top-4 cards
-with leave-category-out odds AUC 0.705 vs TVL-only 0.480, Brier 0.218 vs
-base-rate 0.248, watchlist 40/40, and median farm break-even $10.19
-(cost only, reward unknown), all computed from `data.js` at render time;
-larger headline and card numbers; shorter lede. The dashboard source fits
-the dossier text cap whole (65,279 of 65,536 bytes, no cut marker).
-See V5_SUMMARY.md.
+Evidence Ledger is the default mode: readable KPI strip (odds AUC 0.705 vs
+TVL-only 0.480 leave-category-out, lift 1.46x, Brier, capture@40 with its
+denominator, Spearman, median conditional break-even), ledger ranking,
+and a farm-plan table (protocol, action, capital, assumed network cost,
+time, reward Unknown, conditional break-even, risk). Clean Terminal is
+the second mode over the identical board. Farm verdict filter and CSV
+export were added; row detail separates capital, assumed gas, protocol
+fee Unknown, foregone yield, minimum conditional break-even reward, and
+0.5x/1x/2x capital sensitivity. Ranking unchanged; board byte-identical
+(SHA256 f72839e72f29c4cd7d023bf7e1ceb247c9d985c6323180b17e2c821cc4432975).
+Labels: fixture snapshot as of 2026-11-14, records no token, odds are a
+cohort proxy not a launch probability, farm reward unknown.
 
 ## What is new in v4
 
