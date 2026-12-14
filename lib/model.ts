@@ -186,6 +186,12 @@ export interface OddsFoldMetrics {
   auc_tvl_only: number;
   log_loss: number;
   mean_predicted: number;
+  /** Tokened rate in the top odds quintile / base rate (same fold). */
+  lift_top_quintile: number;
+  /** Share of tokened cohort captured in the top 40 by odds (same fold). */
+  capture_at_40: number;
+  /** Spearman rank correlation, odds vs tokened label (same fold). */
+  spearman: number;
 }
 
 export interface OddsValidationReport {
@@ -1056,6 +1062,29 @@ function oddsMetrics(label: string, pairs: Array<{ y: number; p: number; pTvl: n
           }, 0) / n,
           4,
         );
+  const byOdds = [...pairs].sort((a, b) => b.p - a.p);
+  const quintile = byOdds.slice(0, Math.max(1, Math.floor(n / 5)));
+  const quintileRate = quintile.length > 0 ? quintile.filter((r) => r.y === 1).length / quintile.length : 0;
+  const capture40 = tokened > 0 ? byOdds.slice(0, 40).filter((r) => r.y === 1).length / tokened : 0;
+  const rankOf = (vals: number[]): number[] => {
+    const order = vals.map((v, i) => [v, i] as [number, number]).sort((a, b) => a[0] - b[0]);
+    const ranks = new Array<number>(vals.length);
+    for (let i = 0; i < order.length;) {
+      let j = i;
+      while (j + 1 < order.length && order[j + 1]![0] === order[i]![0]) j++;
+      const avg = (i + j) / 2 + 1;
+      for (let k = i; k <= j; k++) ranks[order[k]![1]] = avg;
+      i = j + 1;
+    }
+    return ranks;
+  };
+  const rp = rankOf(pairs.map((r) => r.p));
+  const ry = rankOf(pairs.map((r) => r.y));
+  const mean = (v: number[]): number => (v.length > 0 ? v.reduce((s2, x) => s2 + x, 0) / v.length : 0);
+  const mp = mean(rp); const my = mean(ry);
+  let cov = 0; let vp = 0; let vy = 0;
+  for (let i = 0; i < n; i++) { cov += (rp[i]! - mp) * (ry[i]! - my); vp += (rp[i]! - mp) ** 2; vy += (ry[i]! - my) ** 2; }
+  const spearman = vp > 0 && vy > 0 ? cov / Math.sqrt(vp * vy) : 0;
   return {
     label,
     n,
@@ -1068,6 +1097,9 @@ function oddsMetrics(label: string, pairs: Array<{ y: number; p: number; pTvl: n
     auc_tvl_only: aucOf((r) => r.pTvl),
     log_loss: logLoss,
     mean_predicted: roundTo(n > 0 ? pairs.reduce((s, r) => s + r.p, 0) / n : 0, 4),
+    lift_top_quintile: roundTo(baseRate > 0 ? quintileRate / baseRate : 0, 4),
+    capture_at_40: roundTo(capture40, 4),
+    spearman: roundTo(spearman, 4),
   };
 }
 

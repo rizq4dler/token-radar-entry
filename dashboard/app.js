@@ -690,7 +690,7 @@ el('span', { class: 'meta', text: 'TVL ' + fmtUsd(r.tvl_usd) + ' · 7d ' + fmtPc
 });
 return el('section', { class: 'hero', 'aria-label': 'Top 4' }, cards);
 }
-function proof(){var o=DATA.odds_validation.leave_category_out.pooled,b=DATA.rows.map(function(r){return r.farm_budget.break_even_reward_usd}).sort(function(x,y){return x-y});function c(k,v,m){return el('div',{class:'hcard'},el('span',{class:'kick',text:k}),el('span',{class:'val',text:v}),el('span',{class:'meta',text:m}))}return el('section',{class:'hero','aria-label':'Validation proof'},c('Odds AUC · leave-category-out',fmtNum(o.auc,3),'TVL-only '+fmtNum(o.auc_tvl_only,3)),c('Brier · lower wins',fmtNum(o.brier,3),'Base '+fmtNum(o.brier_base_rate,3)+' · TVL-only '+fmtNum(o.brier_tvl_only,3)),c('Watchlist covered',DATA.accounting.watchlist_ranked+'/'+DATA.watchlist_size,'All watchlist protocols ranked'),c('Median farm break-even','$'+b[Math.floor(b.length/2)].toFixed(2),'Cost only · reward unknown'))}
+function proof(){var o=DATA.odds_validation.leave_category_out.pooled,b=DATA.rows.map(function(r){return r.farm_budget.break_even_reward_usd}).sort(function(x,y){return x-y});function c(k,v,m,cls){return el('div',{class:'hcard '+(cls||'')},el('span',{class:'kick',text:k}),el('span',{class:'val',text:v}),el('span',{class:'meta',text:m}))}return el('div',null,el('section',{class:'hero duel','aria-label':'Validation proof'},c('Odds AUC vs TVL-only \u00b7 leave-category-out',fmtNum(o.auc,3)+' vs '+fmtNum(o.auc_tvl_only,3),'Chance = 0.500 \u00b7 cohort proxy, not a launch probability','big'),c('Lift top-quintile vs base rate',fmtNum(o.lift_top_quintile,2)+'x','Capture@40 '+fmtNum(o.capture_at_40*100,1)+'% of tokened cohort \u00b7 leave-category-out'),c('Brier \u00b7 lower wins',fmtNum(o.brier,3),'Base '+fmtNum(o.brier_base_rate,3)+' \u00b7 TVL-only '+fmtNum(o.brier_tvl_only,3))),el('p',{class:'punch',text:'Watchlist '+DATA.accounting.watchlist_ranked+'/'+DATA.watchlist_size+' ranked \u00b7 Spearman odds-vs-outcome '+fmtNum(o.spearman,3)+' \u00b7 Median farm break-even $'+b[Math.floor(b.length/2)].toFixed(2)+' cost only, reward unknown \u00b7 Fixture snapshot, records no token'}))}
 function fbar() {
 function t(label, tab) { return el('button', { type: 'button', 'aria-pressed': state.tab === tab ? 'true' : 'false', text: label, onclick: function () { state.tab = tab; render(); } }); }
 return el('div', { class: 'tabs fbar' },
@@ -709,8 +709,8 @@ main.appendChild(header());
 main.appendChild(ticker());
 var shell = el('div', { class: 'shell' });
 shell.appendChild(fbar());
-shell.appendChild(hero());
 shell.appendChild(proof());
+shell.appendChild(hero());
 shell.appendChild(lede());
 var strip = integrityStrip();
 if (strip) shell.appendChild(strip);

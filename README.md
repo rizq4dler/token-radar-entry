@@ -24,7 +24,17 @@ mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.js
 
 `main.ts` parses the snapshot with `parseSnapshot`, builds the ranked board and radar data with `buildRadar` from `lib/model.ts`, and checks the board against the gate's rules with `boardIssue`. It then writes `board.json` and the dashboard's `data.js`, re-reads both and refuses to hand in a board and a page that disagree, copies `dashboard/` and `screenshots/`, and writes `dossier.json` with `buildDossier` from the vendored make.fun library.
 
-## What is new in v5
+## What is new in v6
+
+Cover hero is the validation duel: odds AUC 0.705 vs TVL-only 0.480
+(leave-category-out), lift top-quintile 1.46x vs base rate, capture@40
+18.4% of the tokened cohort, Brier 0.218 vs base 0.248, Spearman
+odds-vs-outcome 0.353. Ranking unchanged; the board is byte-identical
+to v3/v4/v5 (`board.json` SHA256
+`f72839e72f29c4cd7d023bf7e1ceb247c9d985c6323180b17e2c821cc4432975`).
+See V6_SUMMARY.md.
+
+## What was new in v5
 
 Presentation only; the board is byte-identical to v3/v4
 (`board.json` SHA256 `f72839e72f29c4cd7d023bf7e1ceb247c9d985c6323180b17e2c821cc4432975`).
