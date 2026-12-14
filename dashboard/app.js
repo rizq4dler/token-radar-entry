@@ -201,12 +201,6 @@ var segs=[['Tokened',a.tokened,'#5b7a6e'],['Watchlist ranked',a.watchlist_ranked
 var off=0,ds='';
 segs.forEach(function(s){ds+=arc(54,s[1]/a.total_protocols,off,s[2],22);off+=s[1]/a.total_protocols;});
 var viz=[el('div',{class:'b'},el('div',{html:svgTag(140,140,'<g transform="translate(70 70) rotate(-90)">'+ds+'</g><text x="70" y="67" text-anchor="middle" class="n">'+a.total_protocols+'</text><text x="70" y="82" text-anchor="middle">protocols</text>')}),lg(segs.map(function(s){return [s[0],String(s[1]),s[2]];})))];
-var ov=DATA.odds_validation?DATA.odds_validation.leave_category_out.pooled:null;
-if(ov&&DATA.odds_fit){var rs=arc(52,ov.auc,0,'#22d3ee',10)+arc(40,DATA.odds_fit.base_rate,0,'#2ec98f',10)+arc(28,ov.auc_tvl_only,0,'#8fb8a6',10);
-viz.push(el('div',{class:'b'},el('div',{html:svgTag(120,120,'<g transform="translate(60 60) rotate(-90)">'+rs+'</g><text x="60" y="57" text-anchor="middle" class="s">'+fmtNum(ov.auc,3)+'</text><text x="60" y="72" text-anchor="middle">AUC</text>')}),el('div',null,el('div',{class:'c',text:'Token odds — cohort proxy'}),lg([['LCO AUC',fmtNum(ov.auc,3),'#22d3ee'],['Base rate',fmtNum(DATA.odds_fit.base_rate,3),'#2ec98f'],['TVL-only AUC',fmtNum(ov.auc_tvl_only,3),'#8fb8a6']]))));
-var br=[['AUC Odds',ov.auc,1,'#22d3ee'],['AUC TVL-only',ov.auc_tvl_only,1,'#8fb8a6'],['Brier Odds',ov.brier,1,'#22d3ee'],['Brier TVL-only',ov.brier_tvl_only,1,'#8fb8a6'],['Brier Base',ov.brier_base_rate,1,'#d9a441']],bs='';
-br.forEach(function(r,i){var w=Math.round(r[1]/r[2]*175);bs+='<text x="0" y="'+(i*20+13)+'">'+r[0]+'</text><rect x="104" y="'+(i*20)+'" width="'+w+'" height="12" fill="'+r[3]+'"/><text x="'+(108+w)+'" y="'+(i*20+13)+'">'+r[1].toFixed(3)+'</text>';});
-viz.push(el('div',{class:'f'},el('div',{class:'c',text:'AUC / Brier — LCO pooled · Brier lower is better'}),el('div',{html:svgTag(360,100,bs)})));}
 var kids = [
 el('h2', { text: 'Where all ' + a.total_protocols + ' protocols go' }),
 el('p', { class: 'sub', text: 'Computed at build time; none hand-written. Select a number to see its rows.' }),
